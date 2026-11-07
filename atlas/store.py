@@ -88,9 +88,22 @@ class FileRecord:
     edges: list[Edge] = field(default_factory=list)
 
 
+def open_store(repo: Path, db_rel: str = ".atlas/index.db") -> "Store":
+    """Open the repo's index. If the repo's filesystem can't host SQLite (a
+    read-only checkout, a network drive, a mounted Windows folder), keep the
+    index in ~/.cache/atlas/ keyed by the repo path instead."""
+    import hashlib
+    try:
+        return Store(repo / db_rel)
+    except (sqlite3.OperationalError, OSError):
+        key = hashlib.sha1(str(repo.resolve()).encode()).hexdigest()[:16]
+        return Store(Path.home() / ".cache" / "atlas" / f"{key}.db")
+
+
 class Store:
     def __init__(self, db_path: Path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = db_path
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")

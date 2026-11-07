@@ -14,7 +14,7 @@ from mcp.server.mcpserver import MCPServer
 
 from .indexer import index_repo
 from .notes import load_notes, notes_about, write_note
-from .store import Store
+from .store import Store, open_store
 
 DB_REL = ".atlas/index.db"
 
@@ -22,7 +22,7 @@ DB_REL = ".atlas/index.db"
 class Atlas:
     def __init__(self, repo: Path):
         self.repo = repo.resolve()
-        self.store = Store(self.repo / DB_REL)
+        self.store = open_store(self.repo, DB_REL)
         self.lock = threading.Lock()
 
     def refresh(self) -> dict:

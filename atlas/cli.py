@@ -10,18 +10,19 @@ from pathlib import Path
 from . import __version__
 from .indexer import index_repo
 from .server import DB_REL, build_server, main as serve_main
-from .store import Store
+from .store import Store, open_store
 
 
 def cmd_index(args: argparse.Namespace) -> None:
     repo = Path(args.repo).resolve()
-    store = Store(repo / DB_REL)
+    store = open_store(repo, DB_REL)
     t = time.time()
     res = index_repo(repo, store)
     s = store.stats()
     print(f"{res['indexed']} indexed, {res['unchanged']} unchanged, {res['removed']} removed "
           f"in {time.time() - t:.1f}s")
     print(f"{s['files']} files, {s['loc']:,} loc, {s['symbols']:,} symbols, {s['edges']:,} edges")
+    print(f"index: {store.path}")
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
