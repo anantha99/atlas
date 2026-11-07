@@ -94,7 +94,18 @@ class Store:
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
-        self.db.execute("PRAGMA journal_mode = WAL")
+        # WAL needs shared memory the filesystem may not support (network
+        # drives, mounted Windows folders). Try it, fall back to DELETE.
+        try:
+            self.db.execute("PRAGMA journal_mode = WAL")
+            self.db.execute("CREATE TABLE IF NOT EXISTS _probe (x)")
+            self.db.execute("DROP TABLE _probe")
+        except sqlite3.OperationalError:
+            self.db.close()
+            self.db = sqlite3.connect(db_path, check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA foreign_keys = ON")
+            self.db.execute("PRAGMA journal_mode = DELETE")
         self.db.executescript(SCHEMA)
 
     # --- meta -------------------------------------------------------------
