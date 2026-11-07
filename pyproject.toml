@@ -1,0 +1,22 @@
+[project]
+name = "atlas-map"
+version = "0.1.0"
+description = "Atlas — a continuously updated map of any codebase, served over MCP"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = [
+    "tree-sitter>=0.23",
+    "tree-sitter-language-pack>=0.2",
+    "mcp>=1.2",
+]
+
+[project.scripts]
+atlas = "atlas.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["atlas*"]
