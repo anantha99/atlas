@@ -141,17 +141,26 @@ def _doc_for(n: Node, src: bytes) -> str:
 def _clean_comment(t: str) -> str:
     lines = []
     for ln in t.splitlines():
-        ln = ln.strip().lstrip("/*#!").strip()
+        ln = ln.strip().lstrip("/*#!").rstrip("*/").strip()
         if ln and not ln.startswith("@"):
             lines.append(ln)
     return " ".join(lines)
 
 
+ANNOTATION_RE = re.compile(r"^\s*(@\w[\w.]*(\([^)]*\))?|#\[[^\]]*\])\s*")
+
+
 def _signature(n: Node, src: bytes) -> str:
-    for ln in _text(n, src).splitlines():
+    text = _text(n, src)
+    while True:  # drop leading annotations / attributes, even on the same line
+        stripped = ANNOTATION_RE.sub("", text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    for ln in text.splitlines():
         ln = ln.strip()
-        if ln and not ln.startswith(("@", "#[", "//", "/*", "*")):
-            return ln[:200]
+        if ln and not ln.startswith(("//", "/*", "*")):
+            return ln.split("{", 1)[0].rstrip() [:200] or ln[:200]
     return ""
 
 
