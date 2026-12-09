@@ -352,8 +352,9 @@ def run_benchmark(
             )
 
     stem = tasks_path.stem
-    jsonl_out = out_path or Path("bench/results") / f"{stem}.jsonl"
-    md_out = summary_path or Path("bench/results") / f"{stem}.md"
+    suffix = ".dry-run" if dry_run else ""
+    jsonl_out = out_path or Path("bench/results") / f"{stem}{suffix}.jsonl"
+    md_out = summary_path or Path("bench/results") / f"{stem}{suffix}.md"
     write_jsonl(jsonl_out, results)
     md_out.parent.mkdir(parents=True, exist_ok=True)
     md_out.write_text(
