@@ -39,14 +39,17 @@ def _parse(rel: str, text: str) -> Note:
 
 
 def load_notes(repo: Path) -> list[Note]:
-    d = repo / NOTES_DIR
+    d = (repo / NOTES_DIR).resolve()
     if not d.is_dir():
         return []
+    repo_root = repo.resolve()
     notes = []
     for p in sorted(d.rglob("*.md")):
         try:
-            notes.append(_parse(str(p.relative_to(repo)), p.read_text("utf-8", "replace")))
-        except OSError:
+            resolved = p.resolve()
+            resolved.relative_to(d)
+            notes.append(_parse(str(resolved.relative_to(repo_root)), resolved.read_text("utf-8", "replace")))
+        except (OSError, ValueError):
             pass
     return notes
 
