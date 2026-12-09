@@ -27,6 +27,7 @@ from .store import Store, open_store
 from .tracker import RepoTracker
 
 DB_REL = ".atlas/index.db"
+MAX_WEBHOOK_BYTES = 1_048_576  # 1 MiB cap for webhook payloads
 
 
 def _sanitize_repo_url(raw: str) -> str:
@@ -145,7 +146,22 @@ def build_server(
                 {"error": "ATLAS_WEBHOOK_SECRET is not configured"},
                 status_code=503,
             )
-        body = await request.body()
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_WEBHOOK_BYTES:
+                    return JSONResponse({"error": "Webhook payload too large"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"error": "Invalid Content-Length"}, status_code=400)
+
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_WEBHOOK_BYTES:
+                return JSONResponse({"error": "Webhook payload too large"}, status_code=413)
+            chunks.append(chunk)
+        body = b"".join(chunks)
         sig = request.headers.get("X-Hub-Signature-256")
         if not verify_github_signature(body, sig, secret):
             return JSONResponse({"error": "Invalid webhook signature"}, status_code=401)
