@@ -150,7 +150,7 @@ class WorkspaceTools:
             if name == "edit_file":
                 return self._edit_file(args["path"], args["old_text"], args["new_text"], cumulative_tokens)
             if name == "run_command":
-                return self._run_command(args["command"])
+                return self._run_command(args["command"], cumulative_tokens)
             return f"Unknown tool: {name}"
         except Exception as exc:
             return f"Tool error ({name}): {exc}"
@@ -228,7 +228,12 @@ class WorkspaceTools:
         self._record_touch(norm, cumulative_tokens)
         return f"Updated {norm}."
 
-    def _run_command(self, command: str) -> str:
+    def _run_command(self, command: str, cumulative_tokens: int) -> str:
+        if self.tokens_to_first_gold_file is None:
+            for gf in self.gold_files:
+                if gf in command:
+                    self._record_touch(gf, cumulative_tokens)
+                    break
         proc = subprocess.run(
             command,
             shell=True,
@@ -238,6 +243,19 @@ class WorkspaceTools:
             text=True,
             timeout=90,
         )
+        if self.tokens_to_first_gold_file is None:
+            st = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=self.workdir,
+                capture_output=True,
+                text=True,
+            )
+            if st.returncode == 0:
+                for line in st.stdout.splitlines():
+                    rel = line[3:].strip().split(" -> ")[-1].strip("/")
+                    if rel in self.gold_files:
+                        self._record_touch(rel, cumulative_tokens)
+                        break
         combined = f"exit_code={proc.returncode}\n"
         if proc.stdout:
             combined += proc.stdout
