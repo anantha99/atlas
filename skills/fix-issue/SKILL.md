@@ -17,8 +17,12 @@ Atlas is the map. You are the one who reads and edits files.
 6. Before editing a symbol, `atlas_dependents` on it. Every caller is a place
    your change could break.
 7. Fix, run the test, run the surrounding test file.
-8. If you learned something the code doesn't say (a gotcha, an invariant, a
-   deprecation), `atlas_note` it so the next person doesn't relearn it.
+8. If the map, a note, or a skill misled you (missing coverage, wrong
+   information, or stale guidance), call `atlas_flag(kind, target, detail)`
+   with `kind` set to `missing`, `wrong`, or `stale` so a curator can fix it.
+9. If you learned something the code doesn't say (a gotcha, an invariant, a
+   deprecation) and you are updating repo knowledge directly, `atlas_note` it
+   so the next person doesn't relearn it.
 
 Stop and ask if `atlas_search` returns nothing relevant twice in a row —
 the map may need a reindex, or the issue is in a dependency.
