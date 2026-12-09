@@ -1,4 +1,4 @@
-"""MCP server exposing the map.
+"""MCP server exposing the map (stdio and streamable HTTP with /healthz & /webhook).
 
 Five read tools and one write tool. Output is compact plain text, because
 the target consumers are cheap models that read prose better than JSON.
@@ -6,32 +6,78 @@ the target consumers are cheap models that read prose better than JSON.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
+import anyio
 from mcp.server.mcpserver import MCPServer
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from .indexer import index_repo
 from .notes import load_notes, notes_about, write_note
 from .store import Store, open_store
+from .tracker import RepoTracker
 
 DB_REL = ".atlas/index.db"
 
 
 class Atlas:
-    def __init__(self, repo: Path):
+    def __init__(self, repo: Path, tracker: RepoTracker | None = None):
         self.repo = repo.resolve()
         self.store = open_store(self.repo, DB_REL)
         self.lock = threading.Lock()
+        self.tracker = tracker
+        self.last_indexed_at: str | None = None
 
     def refresh(self) -> dict:
         with self.lock:
-            return index_repo(self.repo, self.store, log=lambda *_: None)
+            res = index_repo(self.repo, self.store, log=lambda *_: None)
+            self.last_indexed_at = datetime.now(timezone.utc).isoformat()
+            return res
+
+    def sync(self) -> dict:
+        if self.tracker is not None:
+            return self.tracker.sync(self)
+        res = self.refresh()
+        return {
+            "updated": res["indexed"] > 0 or res["removed"] > 0,
+            "commit": self.indexed_sha,
+            "last_indexed_at": self.last_indexed_at,
+            "indexed": res["indexed"],
+        }
+
+    @property
+    def indexed_sha(self) -> str | None:
+        with self.lock:
+            return self.store.get_meta("git_sha")
 
     @property
     def notes(self):
         return load_notes(self.repo)
+
+    def health(self) -> dict[str, Any]:
+        with self.lock:
+            stats = self.store.stats()
+            sha = self.store.get_meta("git_sha")
+            remote = self.store.get_meta("git_remote")
+        data: dict[str, Any] = {
+            "status": "ok",
+            "repo": remote or str(self.repo),
+            "commit": sha,
+            "last_indexed_at": self.last_indexed_at,
+            "files": stats["files"],
+            "symbols": stats["symbols"],
+        }
+        if self.tracker is not None:
+            data["branch"] = self.tracker.branch
+        return data
 
 
 def _fmt_notes(notes) -> str:
@@ -43,8 +89,29 @@ def _fmt_notes(notes) -> str:
     return "\n".join(out)
 
 
-def build_server(repo: Path) -> MCPServer:
-    atlas = Atlas(repo)
+def verify_github_signature(payload: bytes, signature_header: str | None, secret: str) -> bool:
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature_header)
+
+
+def parse_listen_addr(addr: str) -> tuple[str, int]:
+    """Parse ':8080', '127.0.0.1:8080', or '8080' into (host, port)."""
+    raw = addr.strip()
+    if ":" not in raw:
+        return "0.0.0.0", int(raw)
+    host, _, port_str = raw.rpartition(":")
+    return (host or "0.0.0.0"), int(port_str)
+
+
+def build_server(
+    repo: Path,
+    *,
+    tracker: RepoTracker | None = None,
+    webhook_secret: str | None = None,
+) -> MCPServer:
+    atlas = Atlas(repo, tracker=tracker)
     atlas.refresh()
     mcp = MCPServer("atlas", instructions=(
         "Atlas is a map of this codebase. Call atlas_overview first to learn the "
@@ -52,22 +119,61 @@ def build_server(repo: Path) -> MCPServer:
         "to find where things live before reading files. Atlas is a map, not the "
         "territory: it names files and lines, you read them."
     ))
+    mcp._atlas = atlas  # type: ignore[attr-defined]
+
+    @mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(_request: Request) -> JSONResponse:
+        return JSONResponse(atlas.health())
+
+    @mcp.custom_route("/webhook", methods=["POST"])
+    async def webhook(request: Request) -> JSONResponse:
+        secret = webhook_secret if webhook_secret is not None else os.environ.get("ATLAS_WEBHOOK_SECRET")
+        if not secret:
+            return JSONResponse(
+                {"error": "ATLAS_WEBHOOK_SECRET is not configured"},
+                status_code=503,
+            )
+        body = await request.body()
+        sig = request.headers.get("X-Hub-Signature-256")
+        if not verify_github_signature(body, sig, secret):
+            return JSONResponse({"error": "Invalid webhook signature"}, status_code=401)
+
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except json.JSONDecodeError:
+            return JSONResponse({"error": "Invalid JSON payload"}, status_code=400)
+
+        ref = payload.get("ref") if isinstance(payload, dict) else None
+        if atlas.tracker is not None and isinstance(ref, str) and ref.startswith("refs/heads/"):
+            pushed_branch = ref[len("refs/heads/"):]
+            if pushed_branch != atlas.tracker.branch:
+                return JSONResponse(
+                    {"ok": True, "ignored": True, "reason": f"branch {pushed_branch} != {atlas.tracker.branch}"}
+                )
+
+        result = await anyio.to_thread.run_sync(atlas.sync)
+        return JSONResponse({"ok": True, **result})
 
     @mcp.tool()
     def atlas_overview() -> str:
         """Repository overview: languages, size, top modules, and team notes.
         Call this first."""
-        atlas.refresh()
-        s = atlas.store.stats()
+        if atlas.tracker is None:
+            atlas.refresh()
+        with atlas.lock:
+            s = atlas.store.stats()
+            remote = atlas.store.get_meta("git_remote") or atlas.repo
+            sha = (atlas.store.get_meta("git_sha") or "?")[:12]
+            mods = atlas.store.modules()[:25]
         out = [
-            f"Repo: {atlas.store.get_meta('git_remote') or atlas.repo}",
-            f"Commit: {(atlas.store.get_meta('git_sha') or '?')[:12]}",
+            f"Repo: {remote}",
+            f"Commit: {sha}",
             f"{s['files']} files, {s['loc']:,} lines, {s['symbols']:,} symbols, {s['edges']:,} edges",
             "Languages: " + ", ".join(f"{k} ({v})" for k, v in s["languages"].items()),
             "",
             "Modules (by size):",
         ]
-        for m in atlas.store.modules()[:25]:
+        for m in mods:
             out.append(f"- {m['module']}: {m['files']} files, {m['loc']:,} loc, {m['symbols']} symbols")
         out.append(_fmt_notes(atlas.notes))
         return "\n".join(out)
@@ -76,7 +182,8 @@ def build_server(repo: Path) -> MCPServer:
     def atlas_search(query: str, limit: int = 15) -> str:
         """Search symbols (names, signatures, docstrings) and team notes.
         Use words from the issue or feature, e.g. 'session cookie expiry'."""
-        rows = atlas.store.search(query, limit)
+        with atlas.lock:
+            rows = atlas.store.search(query, limit)
         out = [f"{len(rows)} symbol hits for '{query}':"]
         for r in rows:
             doc = f" — {r['doc'][:100]}" if r["doc"] else ""
@@ -88,28 +195,29 @@ def build_server(repo: Path) -> MCPServer:
     def atlas_symbol(name: str) -> str:
         """Where a symbol is defined, what it extends, what it calls, and how
         many places depend on it. Accepts short or dotted names."""
-        rows = atlas.store.symbol(name)
-        if not rows:
-            return f"No definition named '{name}'. Try atlas_search."
-        out = []
-        for r in rows:
-            out.append(f"{r['kind']} {r['qualname']}  {r['file']}:{r['line_start']}-{r['line_end']}")
-            out.append(f"  {r['signature']}")
-            if r["doc"]:
-                out.append(f"  doc: {r['doc'][:300]}")
-            ext = atlas.store.db.execute(
-                "SELECT dst FROM edges WHERE src_symbol=? AND kind='extends'", (r["qualname"],)
-            ).fetchall()
-            if ext:
-                out.append("  extends: " + ", ".join(e["dst"] for e in ext))
-            calls = atlas.store.db.execute(
-                "SELECT dst, COUNT(*) n FROM edges WHERE (src_symbol=? OR src_symbol LIKE ?)"
-                " AND kind='call' GROUP BY dst ORDER BY n DESC LIMIT 15",
-                (r["qualname"], r["qualname"] + ".%")
-            ).fetchall()
-            if calls:
-                out.append("  calls: " + ", ".join(c["dst"] for c in calls))
-        deps = atlas.store.dependents(name, 200)
+        with atlas.lock:
+            rows = atlas.store.symbol(name)
+            if not rows:
+                return f"No definition named '{name}'. Try atlas_search."
+            out = []
+            for r in rows:
+                out.append(f"{r['kind']} {r['qualname']}  {r['file']}:{r['line_start']}-{r['line_end']}")
+                out.append(f"  {r['signature']}")
+                if r["doc"]:
+                    out.append(f"  doc: {r['doc'][:300]}")
+                ext = atlas.store.db.execute(
+                    "SELECT dst FROM edges WHERE src_symbol=? AND kind='extends'", (r["qualname"],)
+                ).fetchall()
+                if ext:
+                    out.append("  extends: " + ", ".join(e["dst"] for e in ext))
+                calls = atlas.store.db.execute(
+                    "SELECT dst, COUNT(*) n FROM edges WHERE (src_symbol=? OR src_symbol LIKE ?)"
+                    " AND kind='call' GROUP BY dst ORDER BY n DESC LIMIT 15",
+                    (r["qualname"], r["qualname"] + ".%")
+                ).fetchall()
+                if calls:
+                    out.append("  calls: " + ", ".join(c["dst"] for c in calls))
+            deps = atlas.store.dependents(name, 200)
         out.append(f"Dependents: {len(deps)} sites (use atlas_dependents for the list)")
         out.append(_fmt_notes(notes_about(atlas.notes, name.split('.')[-1])))
         return "\n".join(out)
@@ -117,7 +225,8 @@ def build_server(repo: Path) -> MCPServer:
     @mcp.tool()
     def atlas_dependents(name: str, limit: int = 30) -> str:
         """Who calls, imports, or extends a symbol. Use before changing it."""
-        rows = atlas.store.dependents(name, limit)
+        with atlas.lock:
+            rows = atlas.store.dependents(name, limit)
         if not rows:
             return f"Nothing in the index references '{name}'."
         out = [f"{len(rows)} dependents of '{name}':"]
@@ -130,19 +239,20 @@ def build_server(repo: Path) -> MCPServer:
     def atlas_module(path: str) -> str:
         """Files, main symbols, and imports under a directory or file path.
         Use a module name from atlas_overview."""
-        files = atlas.store.files_under(path)
-        if not files:
-            return f"No indexed files under '{path}'."
-        out = [f"{len(files)} files under {path}:"]
-        for f in files[:60]:
-            syms = atlas.store.file_symbols(f["path"])
-            top = [s["name"] for s in syms if s["kind"] in ("class", "struct", "interface", "enum", "object")][:6]
-            top += [s["name"] for s in syms if s["kind"] in ("function", "method")][:6 - len(top)]
-            out.append(f"- {f['path']} ({f['loc']} loc, {f['syms']} syms) {', '.join(top)}")
-        imports: dict[str, int] = {}
-        for f in files:
-            for i in atlas.store.file_imports(f["path"]):
-                imports[i] = imports.get(i, 0) + 1
+        with atlas.lock:
+            files = atlas.store.files_under(path)
+            if not files:
+                return f"No indexed files under '{path}'."
+            out = [f"{len(files)} files under {path}:"]
+            for f in files[:60]:
+                syms = atlas.store.file_symbols(f["path"])
+                top = [s["name"] for s in syms if s["kind"] in ("class", "struct", "interface", "enum", "object")][:6]
+                top += [s["name"] for s in syms if s["kind"] in ("function", "method")][:6 - len(top)]
+                out.append(f"- {f['path']} ({f['loc']} loc, {f['syms']} syms) {', '.join(top)}")
+            imports: dict[str, int] = {}
+            for f in files:
+                for i in atlas.store.file_imports(f["path"]):
+                    imports[i] = imports.get(i, 0) + 1
         if imports:
             top_imp = sorted(imports.items(), key=lambda kv: -kv[1])[:15]
             out.append("Imports: " + ", ".join(k for k, _ in top_imp))
@@ -160,6 +270,86 @@ def build_server(repo: Path) -> MCPServer:
     return mcp
 
 
-def main(repo: str | None = None, transport: str = "stdio") -> None:
+def build_http_app(
+    repo: Path,
+    *,
+    tracker: RepoTracker | None = None,
+    webhook_secret: str | None = None,
+    host: str = "127.0.0.1",
+) -> tuple[Any, Atlas]:
+    """Build the Starlette ASGI app exposing streamable HTTP MCP, /healthz, and /webhook."""
+    mcp = build_server(repo, tracker=tracker, webhook_secret=webhook_secret)
+    atlas: Atlas = mcp._atlas  # type: ignore[attr-defined]
+    app = mcp.streamable_http_app(host=host)
+    return app, atlas
+
+
+def serve_http(
+    repo: str | None = None,
+    listen: str = ":8080",
+    *,
+    track: str | None = None,
+    branch: str = "main",
+    interval: float = 60.0,
+    workdir: str | None = None,
+    webhook_secret: str | None = None,
+) -> None:
+    import uvicorn
+
+    host, port = parse_listen_addr(listen)
+    tracker: RepoTracker | None = None
+    if track:
+        wd = Path(workdir) if workdir else None
+        tracker = RepoTracker(track, branch=branch, workdir=wd)
+        repo_path = tracker.ensure_cloned()
+    else:
+        repo_path = Path(repo or os.environ.get("ATLAS_REPO") or ".")
+
+    app, atlas = build_http_app(
+        repo_path,
+        tracker=tracker,
+        webhook_secret=webhook_secret,
+        host=host,
+    )
+    stop_event = tracker.start_polling(atlas, interval) if tracker is not None else None
+    try:
+        uvicorn.run(app, host=host, port=port)
+    finally:
+        if stop_event is not None:
+            stop_event.set()
+
+
+def main(
+    repo: str | None = None,
+    transport: str = "stdio",
+    *,
+    http: str | None = None,
+    track: str | None = None,
+    branch: str = "main",
+    interval: float = 60.0,
+    workdir: str | None = None,
+) -> None:
+    if http:
+        serve_http(
+            repo,
+            listen=http,
+            track=track,
+            branch=branch,
+            interval=interval,
+            workdir=workdir,
+        )
+        return
+
+    if track:
+        tracker = RepoTracker(track, branch=branch, workdir=Path(workdir) if workdir else None)
+        path = tracker.ensure_cloned()
+        mcp = build_server(path, tracker=tracker)
+        stop_event = tracker.start_polling(mcp._atlas, interval)  # type: ignore[attr-defined]
+        try:
+            mcp.run(transport=transport)
+        finally:
+            stop_event.set()
+        return
+
     path = Path(repo or os.environ.get("ATLAS_REPO") or ".")
     build_server(path).run(transport=transport)

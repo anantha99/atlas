@@ -26,13 +26,41 @@ def cmd_index(args: argparse.Namespace) -> None:
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
-    serve_main(args.repo, args.transport)
+    serve_main(
+        args.repo,
+        args.transport,
+        http=args.http,
+        track=args.track,
+        branch=args.branch,
+        interval=args.interval,
+        workdir=args.workdir,
+    )
+
+
+def _query_http(url: str, tool: str, kwargs: dict) -> list[str]:
+    import asyncio
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    endpoint = url.rstrip("/")
+    if not endpoint.endswith("/mcp"):
+        endpoint = endpoint + "/mcp"
+
+    async def _run() -> list[str]:
+        async with streamable_http_client(endpoint) as streams:
+            read_stream, write_stream = streams[0], streams[1]
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                result = await session.call_tool(tool, kwargs)
+                return [getattr(item, "text", str(item)) for item in getattr(result, "content", result)]
+
+    return asyncio.run(_run())
 
 
 def cmd_query(args: argparse.Namespace) -> None:
     """Call a tool from the shell — handy for debugging without an MCP client."""
     import asyncio
-    server = build_server(Path(args.repo))
+
     kwargs = {}
     for kv in args.args:
         k, _, v = kv.partition("=")
@@ -41,6 +69,13 @@ def cmd_query(args: argparse.Namespace) -> None:
         kwargs["limit"] = int(kwargs["limit"])
     if "about" in kwargs:
         kwargs["about"] = kwargs["about"].split(",")
+
+    if args.repo.startswith(("http://", "https://")):
+        for text in _query_http(args.repo, args.tool, kwargs):
+            print(text)
+        return
+
+    server = build_server(Path(args.repo))
     result = asyncio.run(server.call_tool(args.tool, kwargs))
     for item in getattr(result, "content", result):
         print(getattr(item, "text", item))
@@ -70,9 +105,14 @@ def main(argv: list[str] | None = None) -> None:
     a.add_argument("repo", nargs="?", default=".")
     a.set_defaults(fn=cmd_index)
 
-    b = sub.add_parser("serve", help="run the MCP server (stdio by default)")
+    b = sub.add_parser("serve", help="run the MCP server (stdio by default, or --http :PORT)")
     b.add_argument("repo", nargs="?", default=".")
     b.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])
+    b.add_argument("--http", default=None, metavar="[HOST]:PORT", help="serve streamable HTTP MCP, /healthz, and /webhook")
+    b.add_argument("--track", default=None, metavar="GIT_URL", help="clone and track a remote git repo")
+    b.add_argument("--branch", default="main", help="branch to track with --track (default: main)")
+    b.add_argument("--interval", type=float, default=60.0, help="poll interval in seconds with --track (0 to disable)")
+    b.add_argument("--workdir", default=None, help="local checkout directory for --track")
     b.set_defaults(fn=cmd_serve)
 
     c = sub.add_parser("query", help="call a tool directly: atlas query . atlas_search query='session cookie'")
