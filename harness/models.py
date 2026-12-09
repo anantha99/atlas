@@ -42,20 +42,34 @@ class OpenAICompatClient:
         from openai import OpenAI
 
         self.model = model
-        resolved_key = (
-            api_key
-            or os.environ.get("ATLAS_BENCH_API_KEY")
-            or os.environ.get("OPENROUTER_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-        )
-        if not resolved_key:
+        resolved_base = base_url or os.environ.get("ATLAS_BENCH_BASE_URL")
+        if api_key:
+            resolved_key = api_key
+            used_env = "explicit"
+        elif os.environ.get("ATLAS_BENCH_API_KEY"):
+            resolved_key = os.environ["ATLAS_BENCH_API_KEY"]
+            used_env = "ATLAS_BENCH_API_KEY"
+        elif os.environ.get("OPENROUTER_API_KEY"):
+            resolved_key = os.environ["OPENROUTER_API_KEY"]
+            used_env = "OPENROUTER_API_KEY"
+        elif os.environ.get("OPENAI_API_KEY"):
+            resolved_key = os.environ["OPENAI_API_KEY"]
+            used_env = "OPENAI_API_KEY"
+        else:
             raise RuntimeError(
                 "No model API key found. Export OPENROUTER_API_KEY (or OPENAI_API_KEY / "
                 "ATLAS_BENCH_API_KEY), or pass --dry-run."
             )
-        resolved_base = base_url or os.environ.get("ATLAS_BENCH_BASE_URL")
-        if not resolved_base and (os.environ.get("OPENROUTER_API_KEY") or "/" in model):
-            resolved_base = OPENROUTER_BASE_URL
+
+        if not resolved_base:
+            if used_env == "OPENROUTER_API_KEY":
+                resolved_base = OPENROUTER_BASE_URL
+            elif used_env == "OPENAI_API_KEY" and "/" in model:
+                raise RuntimeError(
+                    f"Model '{model}' looks like an OpenRouter model ID, but only OPENAI_API_KEY "
+                    "is set. Set OPENROUTER_API_KEY, ATLAS_BENCH_BASE_URL, or an OpenAI model via "
+                    "ATLAS_BENCH_CHEAP_MODEL / ATLAS_BENCH_FRONTIER_MODEL."
+                )
 
         self._client = OpenAI(api_key=resolved_key, base_url=resolved_base)
 
