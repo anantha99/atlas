@@ -47,7 +47,7 @@ class RepoTracker:
             git_dir = self.workdir / ".git"
             if git_dir.exists():
                 try:
-                    current_url = _git("remote", "get-url", "origin", cwd=self.workdir)
+                    current_url = _git("config", "--get", "remote.origin.url", cwd=self.workdir)
                 except subprocess.CalledProcessError:
                     current_url = ""
                 if current_url != self.url:
