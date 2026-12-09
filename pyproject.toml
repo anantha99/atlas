@@ -11,6 +11,13 @@ dependencies = [
     "mcp>=2.3,<3",
 ]
 
+[project.optional-dependencies]
+bench = [
+    "openai>=1.0",
+    "pytest>=7,<9",
+    "pyyaml>=6.0",
+]
+
 [project.scripts]
 atlas = "atlas.cli:main"
 
@@ -19,4 +26,4 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["atlas*"]
+include = ["atlas*", "harness*"]

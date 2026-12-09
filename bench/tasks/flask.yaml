@@ -1,0 +1,387 @@
+repo: https://github.com/pallets/flask.git
+tasks:
+  - id: flask-6093
+    issue_number: 6093
+    pr_number: 6096
+    base_commit: 514fc6b3e8402e4c646d5284e97a4f0ab50a7c4b
+    test_commit: 05e9c6bd630ecf4ec0ec884b1fc7901663737bc7
+    test_command: "pytest -q tests/test_basic.py tests/test_testing.py"
+    gold_files:
+      - src/flask/app.py
+      - src/flask/testing.py
+    test_files:
+      - tests/test_basic.py
+      - tests/test_testing.py
+    issue_text: |
+      IPv6 addresses parsed incorrectly because of `.partition(":")`?
+
+      Hi, I checked the code and saw that two places use `.partition(":")` on addresses, and IPv6 addresses contain ":".
+
+      This breaks 1. `session_transaction` value setting, and 2. `Flask.run()` if `SERVER_NAME` is set. I've already prepared two tests that fail, you can use them to reproduce:
+
+      1. In `test_testing.py`
+      ```
+      def test_session_transaction_ipv6(app):
+          base_url = "http://[::1]:8000/"
+          client = app.test_client()
+
+          @app.get("/")
+          def index():
+              return str(flask.session.get("value"))
+
+          with client.session_transaction(base_url=base_url) as sess:
+              sess["value"] = 42
+
+          assert client.get("/", base_url=base_url).text == "42"
+      ```
+
+      2. Add one case to `test_run_from_config`
+      ```
+      (None, None, "[::1]:8080", "::1", 8080),
+      ```
+
+      Is this known and intended? I could send the patches for these two places.
+  - id: flask-5786
+    issue_number: 5786
+    pr_number: 5797
+    base_commit: 5addaf833b2e8c7a616f89dd8ad5a44b07d7c000
+    test_commit: 24824ff666e096c4c07d0b75a889088571afe4a6
+    test_command: "pytest -q tests/test_testing.py"
+    gold_files:
+      - src/flask/testing.py
+    test_files:
+      - tests/test_testing.py
+    issue_text: |
+      Session is not updated on redirect target endpoint in tests
+
+      Hello team.
+      During writing tests, I noticed a strange session behavior.
+
+      I want to verify that after a redirect, the target location sets valid session properties, and it seems like in tests, the session properties when following redirects are not saved/exposed to the test environment.
+
+      Here's an example:
+      ```python
+      import pytest
+      from flask import Flask, redirect, session
+
+      @pytest.fixture
+      def app():
+          app = Flask(__name__)
+          app.debug = True
+          app.secret_key = 'test_secret'  # noqa: S105 – fake secret key for testing purposes
+
+          @app.get('/redirect')
+          def do_redirect():
+              print("Redirecting to target endpoint", flush=True)
+              session["redirected"] = "true"
+              return redirect('/target', 302)
+
+          @app.get('/target')
+          def target():
+              print("Target endpoint reached", flush=True)
+              session['foo'] = 'bar'
+              return 'Target', 200
+
+          return app
+
+      @pytest.fixture()
+      def client(app):
+          return app.test_client()
+
+      def test_session(client):
+          with client:
+              response = client.get("/redirect", follow_redirects=True)
+
+              print(f"Session after a redirect: {session.items()}", flush=True)
+              assert response.status_code == 200
+              assert response.data == b"Target"
+
+              assert session.get("redirected") == "true"
+              assert session.get('foo') == 'bar'
+
+              client.get("/target", follow_redirects=True)
+              assert session.get('foo') == 'bar'
+              assert response.data == b"Target"
+      ...
+  - id: flask-5736
+    pr_number: 5736
+    base_commit: 85c5d93cbd049c4bd0679c36fd1ddcae8c37b642
+    test_commit: ed1c9e953e2d67c0994e32e6c8d878291e36d4f7
+    test_command: "pytest -q tests/test_blueprints.py tests/test_templating.py"
+    gold_files:
+      - src/flask/sansio/app.py
+      - src/flask/sansio/blueprints.py
+    test_files:
+      - tests/test_blueprints.py
+      - tests/test_templating.py
+    issue_text: |
+      support call template_filter without parens
+
+      This PR enhances the App.template_filter decorator to support:
+
+      - `@app.template_filter` (without parentheses)
+
+      It also ensures that the original usage remains fully supported, with no breaking changes:
+
+      - `@app.template_filter()`
+      - `@app.template_filter(name="...")`
+      - `@app.template_filter("...")`
+
+      I’m not fully confident in the solution, so I’d like to confirm it first. If it’s good, I’ll apply the same change to template_global and template_test.
+
+      ---
+
+      I considered the following implementation options:
+
+      1. Rename the input parameter to func_or_name to better reflect the logic of how the input is interpreted:
+      ```
+      def template_filter(self, func_or_name: t.Callable[..., t.Any] | str | None = None):
+      ```
+      However, this would be a breaking change for calls like @app.template_filter(name="..."), so I decided to keep the original parameter name for backward compatibility.
+
+      2. Make func_or_name a positional-only parameter and keep name as keyword-only:
+      ```
+      def template_filter(self, func_or_name: t.Callable[..., t.Any] | str | None = None, /, *, name: str | None = None):
+      ```
+
+      This approach is type-safe, but it introduces the awkward case where both func_or_name and name are provided at the same time. It could also be confusing for users reading the function signature.
+
+      So eventually, I decided to keep the original function parameter and distinguish the usage using `if callable(name):`. I’d like to discuss whether there’s a better approach, and I’m open to making improvements based on feedback and suggestions.
+
+      ---
+
+
+      ...
+  - id: flask-5774
+    issue_number: 5774
+    pr_number: 5799
+    base_commit: 49b7e7bc8fb69d605719991d1c0a99fcee689053
+    test_commit: 38b4c1e19b50494cfcdc9332899e09b7fed34979
+    test_command: "pytest -q tests/test_helpers.py"
+    gold_files:
+      - src/flask/helpers.py
+    test_files:
+      - tests/test_helpers.py
+    issue_text: |
+      `stream_with_context` does not work with async routes
+
+      Consider this trivial route + test in `app.py`:
+
+      ```python
+      import flask
+      from flask import Flask
+      from flask import Response
+
+      import pytest
+
+      app = Flask(__name__)
+
+
+      @app.route("/foo")
+      async def foo():
+          def gen():
+              yield "bar"
+
+          return Response(flask.stream_with_context(gen()))
+
+
+      def test_foo():
+          with app.test_client() as client:
+              client.get("/foo")
+      ```
+
+      With the following `requirements.txt`:
+
+      ```
+      flask[async]==3.1.1
+      pytest==8.4.1
+      werkzeug==3.1.3
+      ```
+
+      Running `pytest app.py` results in:
+
+      ```
+      ============================= test session starts ==============================
+      platform darwin -- Python 3.12.11, pytest-8.4.1, pluggy-1.6.0
+      rootdir: /private/tmp/stream_with_context
+      collected 1 item
+
+      app.py F                                                                 [100%]
+
+      =================================== FAILURES ===================================
+      ___________________________________ test_foo ___________________________________
+
+          def test_foo():
+              with app.test_client() as client:
+      >           client.get("/foo")
+
+      app.py:20:
+      _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+      venv/lib/python3.12/site-packages/werkzeug/test.py:1162: in get
+          return self.open(*args, **kw)
+                 ^^^^^^^^^^^^^^^^^^^^^^
+      venv/lib/python3.12/site-packages/flask/testing.py:235: in open
+          response = super().open(
+      venv/lib/python3.12/site-packages/werkzeug/test.py:1116: in open
+          response_parts = self.run_wsgi_app(request.environ, buffered=buffered)
+      ...
+  - id: flask-5928
+    pr_number: 5928
+    base_commit: 7b0088693ece1bd3a9238a6fdf56ed8df7a4d43b
+    test_commit: c34d6e81fd8e405e6d4178bf24b364918811ef17
+    test_command: "pytest -q tests/test_appctx.py tests/test_basic.py tests/test_blueprints.py tests/test_helpers.py tests/test_testing.py"
+    gold_files:
+      - src/flask/app.py
+      - src/flask/ctx.py
+      - src/flask/helpers.py
+    test_files:
+      - tests/test_appctx.py
+      - tests/test_basic.py
+      - tests/test_blueprints.py
+      - tests/test_helpers.py
+      - tests/test_testing.py
+    issue_text: |
+      all teardown callbacks are called despite errors
+
+      Previously, Flask documented that teardown callbacks must not fail. Now, all callbacks will be called, and any errors are collected to be raised at the end. This applies to app and request teardown callbacks and signals. On Python >= 3.11, this will result in an `ExceptionGroup` each for app and request teardown, collected in an `ExceptionGroup` for overall teardown. On 3.10, the first collected error is raise, which basically matches what happens now.
+
+      Also adjusts a bunch of tests to clean up any resources. None were failing with `ResourceWarning`, but this ensures they don't even if they fail for some other reason.
+  - id: flask-5636
+    issue_number: 5636
+    pr_number: 5637
+    base_commit: 10bdf61a0f751f3cb000f8f8ac5ac5b4bb535677
+    test_commit: 7b21d43d4c763b874bc86d4c2d69a48ee492dc22
+    test_command: "pytest -q tests/test_request.py"
+    gold_files:
+      - src/flask/app.py
+    test_files:
+      - tests/test_request.py
+    issue_text: |
+      configure and check `request.trusted_hosts`
+
+      If `request.trusted_hosts` is set, it will be checked when accessing `request.host`/`url`/etc. Add `TRUSTED_HOSTS` config, and check it during routing.
+  - id: flask-5628
+    issue_number: 5628
+    pr_number: 5630
+    base_commit: ce08bc704e24c01582052f5c544fae181d08386f
+    test_commit: 7522c4bcdb10449dc919e0ffbdebb92fe66822b5
+    test_command: "pytest -q tests/test_cli.py"
+    gold_files:
+      - src/flask/cli.py
+    test_files:
+      - tests/test_cli.py
+    issue_text: |
+      dotenv file arg should take precedence over default dotenv files
+
+      As pointed out in #5532, `-e file` is loaded after the default `.env` and `.flaskenv` files, which means it won't override env vars that are set by the defaults. It will be a little tricky to track during CLI startup, but I think it should be possible to fix this so that precedence is: `os.environ` > `-e path` > `.env` > `.flaskenv`.
+  - id: flask-5916
+    issue_number: 5916
+    pr_number: 5917
+    base_commit: d3b78fd18a8d9e224cb9ef58a23cec9b1ffc9ce9
+    test_commit: 12e95c93b488725f80753f34b2e0d24838ca4646
+    test_command: "pytest -q tests/test_basic.py tests/test_blueprints.py tests/test_cli.py tests/test_views.py"
+    gold_files:
+      - src/flask/sansio/app.py
+    test_files:
+      - tests/test_basic.py
+      - tests/test_blueprints.py
+      - tests/test_cli.py
+      - tests/test_views.py
+    issue_text: |
+      `provide_automatic_options` is weird
+
+      While dealing with trying to detect duplicate routes in https://github.com/pallets/werkzeug/issues/3105, I ran into an issue with Flask, which adds `OPTIONS` to every single rule by default.
+
+      I started looking into Flask's `provide_automatic_options` feature, and it's just weird.
+
+      - Why is there a `PROVIDE_AUTOMATIC_OPTIONS` config? What benefit is there to turning `OPTIONS` off at all, let alone configuring it for a given deployment.
+      - Flask adds `OPTIONS` to every route, then has a check that runs on dispatching _every_ request to see if the method was `OPTIONS` and `provide_automatic_options` was enabled for the rule. Performing this check for every request seems wasteful, as opposed to adding an actual rule and endpoint so that the routing that's already happening handles it.
+          - But adding a rule is also sort of bad, as it results in a bunch of duplicate rules since Flask has no way to know what other rules have already been added. This can be caught with Werkzeug 3.2, and doesn't cause problems in earlier versions, but it's still annoying.
+      - `provide_automatic_options` can be set as an attribute on the view function. There are some other attributes that are barely documented as well, such as `required_methods`. This is presumably mostly for `View` classes, but works on functions too, making type annotations unhelpful.
+      - If `PROVIDE_AUTOMATIC_OPTIONS` is disabled (not the default), the logic for the `provide_automatic_options` argument and attribute doesn't work correctly to _enable_ it, it only works for _disabling_.
+      ...
+  - id: flask-5621
+    issue_number: 5621
+    pr_number: 5632
+    base_commit: 7522c4bcdb10449dc919e0ffbdebb92fe66822b5
+    test_commit: a20bcff8dc4e263312cfd74c11e432bfe8c194c1
+    test_command: "pytest -q tests/test_basic.py"
+    gold_files:
+      - src/flask/app.py
+      - src/flask/sessions.py
+    test_files:
+      - tests/test_basic.py
+    issue_text: |
+      Rotating secret keys
+
+      I'd like to have a couple of secret keys available, like so
+      ```
+      app.secret_keys = [
+         'key-1',
+         'key-2',
+      ]
+      ```
+      To allow them to rotate.
+
+      I've seen this issue which seems to have auto-closed
+      https://github.com/pallets/flask/issues/1574
+
+      It seems like itsdangerous now supports this
+      https://github.com/pallets/itsdangerous/pull/141
+
+      This would allow secret keys to be rotated regularly without sessions being invalidated.
+  - id: flask-5553
+    issue_number: 5553
+    pr_number: 5634
+    base_commit: 07c7d5730a2685ef2281cc635e289685e5c3d478
+    test_commit: 10bdf61a0f751f3cb000f8f8ac5ac5b4bb535677
+    test_command: "pytest -q tests/test_basic.py tests/test_blueprints.py"
+    gold_files:
+      - src/flask/app.py
+    test_files:
+      - tests/test_basic.py
+      - tests/test_blueprints.py
+    issue_text: |
+      Revisit SERVER_NAME's impact on routing and external URL generation
+
+      #998 was a discussion regarding the impact the `SERVER_NAME` setting has on an application.  IMO, there was consensus in that issue, including by @mitsuhiko, that `SERVER_NAME` being used both in routing and in URL generation was problematic.  
+
+      That issue was closed by https://github.com/pallets/flask/pull/2635, which made a change regarding subdomain matching.  However, IMO, it did not address the fundamental problem of `SERVER_NAME` impacting two disparate mechanisms in Flask.
+
+      I found two additional issues since #998 that have attempted to point out the problem with `SERVER_NAME`: #2813, #3465
+
+      In #2813, a minimal, complete, and verifiable example was requested and I have therefore prepared an [example gist that demonstrates the problem](https://gist.github.com/rsyring/c50a500a5d35787ef45c1ff1e78d8898).
+
+      The gist's third "currently impossible" test demonstrates that it's currently impossible to:
+
+      * Set `SERVER_NAME` so external URL generation works outside a request context with only an app context; and
+      * Have the app respond properly to multiple host names. 
+
+      My particular use case currently is that I need `SERVER_NAME` set so external URLs will be created accurately in distributed tasks where no web request is present.  Additionally, I need the app to respond to multiple host names 1) the canonical URL the public uses; and 2) the IP address based URL our load balancer uses for health checks.
+
+      ...
+  - id: flask-5815
+    issue_number: 5815
+    pr_number: 5818
+    base_commit: 88a65bb374e87a18816a780dbd4ae69d307aa85c
+    test_commit: 70d04b5a2620705011e65f79ccfd52caa86f5d6a
+    test_command: "pytest -q tests/test_reqctx.py tests/test_subclassing.py"
+    gold_files:
+      - src/flask/app.py
+      - src/flask/ctx.py
+      - src/flask/templating.py
+    test_files:
+      - tests/test_reqctx.py
+      - tests/test_subclassing.py
+    issue_text: |
+      pass context internally instead of using contextvars
+
+      Currently, there are a bunch of different methods on the `Flask` class that run to dispatch each request. Many of these access `request` and other context proxies. We should update them to pass the `AppContext` everywhere instead. This is more convenient after #5812 with only one context object instead of two. As @pgjones pointed out in #5229, not having to access the contextvar is a significant speedup to ASGI Quart, although it doesn't appear to affect WSGI Flask as much. Perhaps if we were serving with greenlets and so contexts were switching more, it would be more noticeable in Flask too.
+
+      The obvious problem is that it is a breaking change to the signatures of all these methods. I'm unsure how many methods are affected, but I'm also unsure how many projects are even subclassing `Flask` to override any of the methods. The fact that the methods are public seems unintentional, compared to the much more common ways of configuring and customizing an app.
+
+      We could continue to support both signatures, showing a deprecation warning for the old one, by adding some detection to `Flask.__init__`. This would add some amount of time during app setup, but wouldn't affect runtime performance of the app.
+
+      ---
+
+      ...

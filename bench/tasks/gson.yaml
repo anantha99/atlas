@@ -1,0 +1,274 @@
+repo: https://github.com/google/gson.git
+tasks:
+  - id: gson-3144
+    pr_number: 3144
+    base_commit: b8bc58254c4bc1c3ef93372c547ccc42b948dd56
+    test_commit: 6c06cbc679fc088fbc36117c9e45244b6b1fe9c4
+    test_command: "mvn -q test -pl gson -Dtest=DefaultTypeAdaptersTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/internal/bind/TypeAdapters.java
+    test_files:
+      - gson/src/test/java/com/google/gson/functional/DefaultTypeAdaptersTest.java
+    issue_text: |
+      Fix URI and URL adapters deserializing the string "null" as null
+
+      The `URI` and `URL` type adapters contain a special case that returns `null` when the JSON string value is exactly `"null"`:
+
+      ```java
+      String nextString = in.nextString();
+      if (nextString.equals("null")) {
+        return null;
+      }
+      ```
+
+      This is wrong in both adapters:
+
+      - For `URI`, `null` is a perfectly valid (relative) URI reference. `new URI("null")` serializes to the JSON string `"null"`, but deserializing that back yields `null` instead of the original URI, so the roundtrip silently corrupts the value.
+      - For `URL`, `"null"` can never be a valid URL (there is no such protocol handler), so returning `null` hides malformed input instead of failing with `JsonSyntaxException` like every other invalid URL does.
+
+      Actual JSON `null` values are already handled by the `in.peek() == JsonToken.NULL` check at the top of `read()`; `testNullSerialization` already covers both types, so removing the special case does not affect null handling.
+
+      I added two regression tests to `DefaultTypeAdaptersTest` and ran the full test class (82 tests) locally against the patched sources; all pass. No other test in the repository references the URI or URL adapters.
+  - id: gson-3131
+    pr_number: 3131
+    base_commit: 7dd33831246abf6e1d3ed568474b6571380d4762
+    test_commit: 8a3638f228b948c78a49f7a55bf5f024e4c24e62
+    test_command: "mvn -q test -pl gson -Dtest=ISO8601UtilsTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/internal/bind/DefaultDateTypeAdapter.java
+      - gson/src/main/java/com/google/gson/internal/bind/util/ISO8601Utils.java
+    test_files:
+      - gson/src/test/java/com/google/gson/internal/bind/util/ISO8601UtilsTest.java
+    issue_text: |
+      Fix `ISO8601Utils#parse` time zone validation
+
+      ### Purpose
+      - Supersedes #3111
+        Not sure why the author closed their PR. The changes here are recreated and not taken as is from the original PR.
+      - Fix date parsing not rejecting some malformed input
+
+
+      ### Description
+      As mentioned in #3111 there is a bug in the current `ISO8601Utils#parse` implementation when a short time zone such as `+00` is extended to `+0000`, causing the parsing end offset to be incorrect.
+      This had previously no visible effect for users because Gson did not validate the parsing end offset.
+
+      It also fixes that trailing data after the time zone indicator `Z` was not rejected.
+  - id: gson-1907
+    issue_number: 1907
+    pr_number: 3130
+    base_commit: 6c06cbc679fc088fbc36117c9e45244b6b1fe9c4
+    test_commit: c616243d1d78c0466b53be39f893094ebb7c6918
+    test_command: "mvn -q test -pl gson -Dtest=TreeTypeAdaptersTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/internal/bind/TreeTypeAdapter.java
+    test_files:
+      - gson/src/test/java/com/google/gson/functional/TreeTypeAdaptersTest.java
+    issue_text: |
+      TreeTypeAdapter.read() may incorrectly hide IOException from InputStream as JsonIOException
+
+      `TreeTypeAdapter.read()` calls `Streams.parse()` which can cause its `Reader`'s `InputStream` to throw an `IOException`, which is obfuscated as a `JsonIOException` `RuntimeException`, which can result in a crash at runtime. For example, if the `Reader` is created from an HTTP response body `InputStream` and the response times out with a `SocketTimeoutException` while reading the response body.
+
+      The [assumption made](https://github.com/google/gson/blob/master/gson/src/main/java/com/google/gson/internal/Streams.java#L57) in `Streams.parse()` that 
+
+      > The stream ended prematurely so it is likely a syntax error.
+
+      does not always hold true.
+
+      I discovered this when I ran into this crash:
+
+      ```
+      Fatal Exception: com.google.gson.JsonIOException: java.net.SocketTimeoutException: timeout
+             at com.google.gson.internal.Streams.parse(Streams.java:62)
+             at com.google.gson.internal.bind.TreeTypeAdapter.read(TreeTypeAdapter.java:65)
+             at com.google.gson.TypeAdapter.fromJson(TypeAdapter.java:260)
+             at com.auth0.android.request.internal.GsonAdapter.fromJson(GsonAdapter.kt:58)
+             at com.auth0.android.request.internal.BaseRequest.execute(BaseRequest.kt:99)
+             at com.auth0.android.request.internal.BaseRequest$start$1.run(BaseRequest.kt:67)
+             at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1167)
+             at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:641)
+             at java.lang.Thread.run(Thread.java:923)
+      ...
+  - id: gson-3137
+    pr_number: 3137
+    base_commit: 216c41b6e70dc04e6856418dd76bb00c854eb6b4
+    test_commit: 845664ba1c307e6c1910d07cfed2f622e0ad8df1
+    test_command: "mvn -q test -pl gson -Dtest=JsonReaderTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/stream/JsonReader.java
+    test_files:
+      - gson/src/test/java/com/google/gson/stream/JsonReaderTest.java
+    issue_text: |
+      Correct logic for BOM detection.
+
+      The addition of `JsonReader.bufferStart` in #3102 gives us a cleaner and more robust way to detect that a BOM character really is at the very beginning of the input. The existing logic could get confused in certain edge cases.
+  - id: gson-3157
+    pr_number: 3157
+    base_commit: 3c13aec04fa0400f9e660ebf344ea5aa925dc3c0
+    test_commit: 7047a257a22cf79eef580538184c0cff6bb6975f
+    test_command: "mvn -q test -pl gson -Dtest=JsonArrayAsListTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/internal/NonNullElementWrapperList.java
+    test_files:
+      - gson/src/test/java/com/google/gson/JsonArrayAsListTest.java
+    issue_text: |
+      Avoid quadratic clearing of JsonArray sublists
+
+      <!--
+          Thank you for your contribution!
+          Please see the contributing guide: https://github.com/google/.github/blob/master/CONTRIBUTING.md
+
+          Keep in mind that Gson is in maintenance mode. If you want to add a new feature, please first search for existing GitHub issues, or create a new one to discuss the feature and get feedback.
+      -->
+
+      ### Purpose
+      <!-- Describe the purpose of this pull request, for example which new feature it adds or which bug it fixes -->
+      <!-- If this pull request closes a GitHub issue, please write "Closes #<issue>", for example "Closes #123" -->
+
+
+      Clearing a range through `JsonArray.asList().subList(from, to).clear()` currently performs quadratic work for large ranges.
+
+      ### Description
+      <!-- If necessary provide more information, for example relevant implementation details or corner cases which are not covered yet -->
+      <!-- If there are related issues or pull requests, link to them by referencing their number, for example "pull request #123" -->
+
+
+
+      `NonNullElementWrapperList` inherits `AbstractList.removeRange`, which removes each element separately. Each indexed removal shifts the remaining elements in its backing `ArrayList`. Override `removeRange` to delegate to the backing list's sublist clear, which removes the range in one operation. This complements #3115 for a separate bulk-removal path.
+
+      Add tests to the existing `JsonArrayAsListTest` for middle, nested, and empty ranges, continued use of a cleared view, and consistency with the backing `JsonArray`. No public API is added.
+
+      ...
+  - id: gson-3163
+    pr_number: 3163
+    base_commit: e5f02ab6c24567d3ca5200afc4076337746b3349
+    test_commit: d9b5079eaa4567219771bba6d04289cf45c7589b
+    test_command: "mvn -q test -pl gson -Dtest=ArrayTest,CollectionTest,DefaultTypeAdaptersTest,MapTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/internal/bind/ArrayTypeAdapter.java
+      - gson/src/main/java/com/google/gson/internal/bind/CollectionTypeAdapterFactory.java
+      - gson/src/main/java/com/google/gson/internal/bind/MapTypeAdapterFactory.java
+      - gson/src/main/java/com/google/gson/internal/bind/TypeAdapters.java
+    test_files:
+      - gson/src/test/java/com/google/gson/functional/ArrayTest.java
+      - gson/src/test/java/com/google/gson/functional/CollectionTest.java
+      - gson/src/test/java/com/google/gson/functional/DefaultTypeAdaptersTest.java
+      - gson/src/test/java/com/google/gson/functional/MapTest.java
+    issue_text: |
+      Throw `JsonSyntaxException` instead of unchecked JDK exceptions…
+
+      …in container and `Locale` adapters.
+
+      - `TypeAdapters.LOCALE`: Throw `JsonSyntaxException` instead of `NullPointerException` when parsing empty (`""`) or delimiter-only (`"_"`) strings that yield no language token.
+      - `MapTypeAdapterFactory`: Catch `NullPointerException` from `map.containsKey` and `map.put` when the key or value is `null` on null-rejecting `Map` implementations (such as `Properties`, `Hashtable`, `TreeMap`, `ConcurrentHashMap`, `ConcurrentSkipListMap`, and `EnumMap`) and wrap it in `JsonSyntaxException`.
+      - `ArrayTypeAdapter`: Reject `null` elements when deserializing into a primitive array (`componentType.isPrimitive()`) with `JsonSyntaxException` instead of failing with `IllegalArgumentException` in `Array.set`.
+      - `CollectionTypeAdapterFactory`: Catch `NullPointerException` from `collection.add` when the element is `null` on null-rejecting `Collection` implementations (such as `ArrayDeque` for `Queue`/`Deque`, `PriorityQueue`, `TreeSet`, and `EnumSet`) and wrap it in `JsonSyntaxException`.
+  - id: gson-3177
+    pr_number: 3177
+    base_commit: f9513020ba76a4f471fd7b750b6b6beb08d7327f
+    test_commit: 7fc4d18d58f39299bcb52fc98ae51b1b7655b9d4
+    test_command: "mvn -q test -pl gson -Dtest=JsonPrimitiveTest,JsonTreeWriterTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/JsonArray.java
+      - gson/src/main/java/com/google/gson/JsonObject.java
+      - gson/src/main/java/com/google/gson/JsonPrimitive.java
+      - gson/src/main/java/com/google/gson/internal/bind/JsonElementTypeAdapter.java
+      - gson/src/main/java/com/google/gson/internal/bind/JsonTreeWriter.java
+    test_files:
+      - gson/src/test/java/com/google/gson/JsonPrimitiveTest.java
+      - gson/src/test/java/com/google/gson/internal/bind/JsonTreeWriterTest.java
+    issue_text: |
+      Add JsonPrimitive.TRUE, FALSE, and of(boolean)
+
+      Introduce public singleton constants `JsonPrimitive.TRUE` and `JsonPrimitive.FALSE` along with `JsonPrimitive.of(boolean)`, and use `JsonPrimitive.of(...)` across Gson (`JsonArray`, `JsonObject`, `JsonElementTypeAdapter`, `JsonTreeWriter`, and `StructTypeAdapter`) instead of allocating a new `JsonPrimitive` instance per boolean value.
+
+      We might later want to add other `JsonPrimitive.of` methods, for example to enable reusing objects for small integer values, but that's a less clear win than for `boolean`.
+
+      We could also conceivably deprecate the `JsonPrimitive(boolean)` constructor in favour of `JsonPrimitive.of(boolean)`.
+  - id: gson-3162
+    pr_number: 3162
+    base_commit: 57731049da3e415be3d5d34db1ca3b80f3c73810
+    test_commit: 65df6e5a99747f73d386f3a61d887a0257255e0f
+    test_command: "mvn -q test -pl gson -Dtest=JdkOptionalTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/GsonBuilder.java
+      - gson/src/main/java/com/google/gson/internal/bind/JdkOptionalTypeAdapters.java
+      - gson/src/main/java/com/google/gson/internal/bind/TypeAdapters.java
+    test_files:
+      - gson/src/test/java/com/google/gson/functional/JdkOptionalTest.java
+    issue_text: |
+      Add built-in TypeAdapterFactory support for java.util.Optional*
+
+      Analogous to `JavaTimeTypeAdapters` in https://github.com/google/gson/pull/2948, this adds built-in `TypeAdapter` support in `JdkOptionalTypeAdapters` for `Optional`, `OptionalInt`, `OptionalLong`, and `OptionalDouble`.
+
+      These adapters preserve the JSON representation previously produced by `ReflectiveTypeAdapterFactory` (`{"value":...}` / `{}` for `Optional`, and `{"isPresent":...,"value":...}` for `OptionalInt`, `OptionalLong`, and `OptionalDouble`) without relying on reflection on private JDK fields (which requires `--add-opens=java.base/java.util=ALL-UNNAMED`) or `sun.misc.Unsafe.allocateInstance` (which cannot instantiate value classes under JEP 401).
+
+      Because `Optional`, `OptionalInt`, `OptionalLong`, and `OptionalDouble` have been available since Java 8 and Android API level 24, `JdkOptionalTypeAdapters` is referenced directly rather than loaded reflectively.
+
+      Refs https://github.com/google/gson/issues/1102
+  - id: gson-3140
+    pr_number: 3140
+    base_commit: d9b5079eaa4567219771bba6d04289cf45c7589b
+    test_commit: 7dd33831246abf6e1d3ed568474b6571380d4762
+    test_command: "mvn -q test -pl gson -Dtest=JsonReaderTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/stream/JsonReader.java
+    test_files:
+      - gson/src/test/java/com/google/gson/stream/JsonReaderTest.java
+    issue_text: |
+      Deduplicate code for JSON string reading and skipping
+
+      ### Purpose
+      Deduplicate the `JsonReader` code for JSON string reading and skipping to make sure it behaves identical
+
+      Supersedes / follow-up for #3138
+
+      ### Description
+      Instead of having separate implementations for reading and skipping of JSON strings, which risks that the behavior of these methods mismatch (as described in #3138), the reading method has been refactored to take a new internal `JsonStringConsumer` interface, which has two implementations:
+      - `JsonStringBuilder`: consumes the value using a `StringBuilder` and builds a `String`
+      - `JsonStringIgnorer`: ignores the value
+
+      As part of that the Unicode surrogate char validation has been refactored:
+      It now runs during consumption of the JSON string instead of on the final constructed `String`. This is necessary to implement it efficiently when skipping a JSON string.
+      Additionally escaped + unescaped (and vice versa) surrogates are no longer allowed (see related https://github.com/google/gson/pull/3116#discussion_r3981751869). That makes the implementation a bit easier, and it is probably rather unlikely that such escaped + unescaped pairs occur in real usage (?).
+  - id: gson-3117
+    pr_number: 3117
+    base_commit: 8b4b55051489132190cb8d1c61eb9dc7f5381295
+    test_commit: ed99017a3b7ff41a08b96f3b972e7599743abe99
+    test_command: "mvn -q test -pl gson -Dtest=JsonReaderPathTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/stream/JsonReader.java
+    test_files:
+      - gson/src/test/java/com/google/gson/stream/JsonReaderPathTest.java
+    issue_text: |
+      Remove redundant `recordPromotedName` calls
+
+      ### Purpose
+      Follow-up for #3098
+
+      ### Description
+      These `recordPromotedName` calls are guarded by a `case PEEKED_LONG`, but it seems `PEEKED_LONG` is only used if an actual number occurred in the JSON document. Whereas when promoting a name to a value, it will always be a JSON string value.
+
+      These redundant calls were also the "expensive" ones, converting a long to a String.
+  - id: gson-3150
+    pr_number: 3150
+    base_commit: e2292f9c9f2e07a4791827e8eea34aa7d80545d6
+    test_commit: 881d2b55de74dd6c2fded7b2cb307b048117af97
+    test_command: "mvn -q test -pl gson -Dtest=FieldExclusionTest,GsonVersionDiagnosticsTest"
+    gold_files:
+      - gson/src/main/java/com/google/gson/Gson.java
+      - gson/src/main/java/com/google/gson/internal/Streams.java
+      - gson/src/main/java/com/google/gson/internal/bind/MapTypeAdapterFactory.java
+      - gson/src/main/java/com/google/gson/internal/bind/TypeAdapters.java
+    test_files:
+      - gson/src/test/java/com/google/gson/functional/FieldExclusionTest.java
+      - gson/src/test/java/com/google/gson/functional/GsonVersionDiagnosticsTest.java
+    issue_text: |
+      Consistently use "Gson" instead of "GSON" as project name
+
+      ### Purpose
+      Fixes inconsistencies in project name references
+
+      ### Description
+      Not completely sure which one is more 'correct' but I assume it might be "Gson" rather than "GSON".
+
+      At least the initial commit https://github.com/google/gson/commit/3764044de62a129b2750e786d246149efa79abee uses "Gson" as well.
