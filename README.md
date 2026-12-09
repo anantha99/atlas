@@ -40,7 +40,15 @@ Requires Python 3.10+. The language pack may download grammars on first use.
 pip install -e .
 atlas index  path/to/repo      # builds .atlas/index.db (incremental after the first run)
 atlas serve  path/to/repo      # MCP over stdio
+atlas serve  --http :8080 --track https://github.com/org/repo.git --branch main
 ```
+
+When serving over HTTP:
+- MCP streamable HTTP endpoint: `http://host:8080/mcp`
+- Health check (indexed commit SHA + timestamp): `GET /healthz`
+- GitHub push webhook (HMAC-SHA256 via `ATLAS_WEBHOOK_SECRET`): `POST /webhook`
+- Query a running HTTP server from the shell: `atlas query http://localhost:8080/mcp atlas_search query="session cookie"`
+- Container deployment: `ATLAS_TRACK_URL=https://github.com/org/repo.git docker compose up --build`
 
 Claude Code:
 
@@ -144,7 +152,7 @@ Atlas ships with short skills that assume the map exists and do nothing else
    cheap + Atlas, frontier, frontier + Atlas. Also measure tokens until the
    first correct file is touched. Dev set: `pallets/flask`, `google/gson`. *(done)*
 3. **Server** — one Atlas per repo, tracking the remote, reindexing on push;
-   every agent on the team connects to the same endpoint.
+   every agent on the team connects to the same endpoint. *(done)*
 4. **Knowledge factory** — working agents flag missing or wrong knowledge instead
    of rewriting it. A scheduled curator reviews flags, merged PRs, issues,
    and agent run traces, then proposes updates to notes and skills for maintainers

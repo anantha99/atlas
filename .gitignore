@@ -1,5 +1,6 @@
 .atlas/index.db*
 .atlas-bench-cache/
+.atlas-workdirs/
 .venv/
 __pycache__/
 *.egg-info/

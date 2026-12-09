@@ -1,0 +1,26 @@
+services:
+  atlas:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      ATLAS_WEBHOOK_SECRET: "${ATLAS_WEBHOOK_SECRET:-}"
+    command:
+      - "--track"
+      - "${ATLAS_TRACK_URL:-https://github.com/pallets/flask.git}"
+      - "--branch"
+      - "${ATLAS_TRACK_BRANCH:-main}"
+      - "--interval"
+      - "${ATLAS_POLL_INTERVAL:-60}"
+      - "--workdir"
+      - "/data/repo"
+    volumes:
+      - atlas-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  atlas-data:
