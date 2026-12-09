@@ -82,6 +82,18 @@ def cmd_query(args: argparse.Namespace) -> None:
         print(getattr(item, "text", item))
 
 
+def _sanitize_terminal(text: str) -> str:
+    """Replace C0/C1 control characters so flag text cannot inject terminal escapes."""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F:
+            out.append(" " if ch in ("\t", "\r", "\n") else f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def cmd_flags_list(args: argparse.Namespace) -> None:
     repo = Path(args.repo).resolve()
     flags = load_flags(repo, only_open=args.open)
@@ -89,12 +101,16 @@ def cmd_flags_list(args: argparse.Namespace) -> None:
         print("No open flags." if args.open else "No flags.")
         return
     for f in flags:
-        meta = [f.created_at]
+        meta = [_sanitize_terminal(f.created_at)]
         if f.commit:
-            meta.append(f"commit={f.commit[:12]}")
+            meta.append(f"commit={_sanitize_terminal(f.commit[:12])}")
         if f.agent:
-            meta.append(f"agent={f.agent}")
-        print(f"[{f.status}] {f.kind:<7} {f.target}  — {f.detail} ({', '.join(meta)}) [id={f.id}]")
+            meta.append(f"agent={_sanitize_terminal(f.agent)}")
+        print(
+            f"[{_sanitize_terminal(f.status)}] {_sanitize_terminal(f.kind):<7} "
+            f"{_sanitize_terminal(f.target)}  — {_sanitize_terminal(f.detail)} "
+            f"({', '.join(meta)}) [id={_sanitize_terminal(f.id)}]"
+        )
 
 
 def _run_bench(bench_args: list[str]) -> None:
