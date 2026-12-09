@@ -34,11 +34,18 @@ def _sanitize_repo_url(raw: str) -> str:
     """Strip embedded userinfo/credentials from HTTP(S)/SSH URLs before exposing them."""
     if "://" not in raw:
         return raw
-    parts = urlsplit(raw)
-    if "@" not in parts.netloc:
-        return raw
-    _, _, hostport = parts.netloc.rpartition("@")
-    return urlunsplit((parts.scheme, hostport, parts.path, parts.query, parts.fragment))
+    try:
+        parts = urlsplit(raw)
+        if "@" not in parts.netloc:
+            return raw
+        _, _, hostport = parts.netloc.rpartition("@")
+        return urlunsplit((parts.scheme, hostport, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        scheme, _, rest = raw.partition("://")
+        authority, sep, path = rest.partition("/")
+        if "@" in authority:
+            _, _, authority = authority.rpartition("@")
+        return f"{scheme}://{authority}{sep}{path}"
 
 
 class Atlas:
