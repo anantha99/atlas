@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Iterator
 
 from tree_sitter import Node, Parser
-from tree_sitter_language_pack import get_parser
+from tree_sitter_language_pack import get_language
 
 from .store import Edge, FileRecord, Store, Symbol
 
@@ -58,7 +58,7 @@ _parsers: dict[str, Parser] = {}
 
 def parser_for(lang: str) -> Parser:
     if lang not in _parsers:
-        _parsers[lang] = get_parser(lang)
+        _parsers[lang] = Parser(get_language(lang))
     return _parsers[lang]
 
 
@@ -133,7 +133,7 @@ def _doc_for(n: Node, src: bytes) -> str:
     if body is not None and body.named_children:
         first = body.named_children[0]
         inner = first.named_children[0] if first.type == "expression_statement" and first.named_children else first
-        if inner.type == "string":
+        if inner.type in ("string", "docstring"):
             return _text(inner, src).strip("\"' \n")[:400]
     return ""
 
