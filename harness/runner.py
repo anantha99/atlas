@@ -66,7 +66,13 @@ def _git(*args: str, cwd: Path | None = None) -> str:
     return res.stdout.strip()
 
 
-def prepare_checkout(repo: str, base_commit: str, cache_dir: Path, workdir: Path) -> None:
+def prepare_checkout(
+    repo: str,
+    base_commit: str,
+    cache_dir: Path,
+    workdir: Path,
+    extra_commits: tuple[str, ...] = (),
+) -> None:
     """Clone (cached) and check out `base_commit` into an isolated `workdir`."""
     local_candidate = Path(repo)
     if local_candidate.exists():
@@ -79,13 +85,17 @@ def prepare_checkout(repo: str, base_commit: str, cache_dir: Path, workdir: Path
         if not mirror.exists():
             _git("clone", "--mirror", "--quiet", repo, str(mirror))
         else:
-            # Only fetch if base_commit is not already present
-            check = subprocess.run(
-                ["git", "cat-file", "-e", f"{base_commit}^{{commit}}"],
-                cwd=mirror,
-                capture_output=True,
+            needed = [c for c in (base_commit, *extra_commits) if c]
+            missing = any(
+                subprocess.run(
+                    ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                    cwd=mirror,
+                    capture_output=True,
+                ).returncode
+                != 0
+                for sha in needed
             )
-            if check.returncode != 0:
+            if missing:
                 _git("fetch", "--all", "--quiet", cwd=mirror)
         _git("clone", "--quiet", str(mirror), str(workdir))
 
@@ -274,7 +284,8 @@ def run_single(
     tokens_to_first_gold: int | None = None
 
     try:
-        prepare_checkout(task.repo, task.base_commit, cache_dir, workdir)
+        extra = (task.test_commit,) if task.test_commit else ()
+        prepare_checkout(task.repo, task.base_commit, cache_dir, workdir, extra_commits=extra)
         ws, prompt_tok, comp_tok, turns = asyncio.run(
             _run_agent_loop(task, workdir, client, use_atlas=use_atlas, max_turns=max_turns)
         )
