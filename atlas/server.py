@@ -14,6 +14,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import anyio
 from mcp.server.mcpserver import MCPServer
@@ -26,6 +27,17 @@ from .store import Store, open_store
 from .tracker import RepoTracker
 
 DB_REL = ".atlas/index.db"
+
+
+def _sanitize_repo_url(raw: str) -> str:
+    """Strip embedded userinfo/credentials from HTTP(S)/SSH URLs before exposing them."""
+    if "://" not in raw:
+        return raw
+    parts = urlsplit(raw)
+    if "@" not in parts.netloc:
+        return raw
+    _, _, hostport = parts.netloc.rpartition("@")
+    return urlunsplit((parts.scheme, hostport, parts.path, parts.query, parts.fragment))
 
 
 class Atlas:
@@ -69,7 +81,7 @@ class Atlas:
             remote = self.store.get_meta("git_remote")
         data: dict[str, Any] = {
             "status": "ok",
-            "repo": remote or str(self.repo),
+            "repo": _sanitize_repo_url(remote) if remote else str(self.repo),
             "commit": sha,
             "last_indexed_at": self.last_indexed_at,
             "files": stats["files"],
