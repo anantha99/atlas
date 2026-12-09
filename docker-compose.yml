@@ -4,7 +4,7 @@ services:
     ports:
       - "8080:8080"
     environment:
-      ATLAS_WEBHOOK_SECRET: "${ATLAS_WEBHOOK_SECRET:-change-me}"
+      ATLAS_WEBHOOK_SECRET: "${ATLAS_WEBHOOK_SECRET:-}"
     command:
       - "--track"
       - "${ATLAS_TRACK_URL:-https://github.com/pallets/flask.git}"
