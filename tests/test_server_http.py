@@ -222,3 +222,108 @@ def test_webhook_returns_503_when_secret_unset(tmp_path: Path, monkeypatch: pyte
         )
         assert code == 503
         assert "ATLAS_WEBHOOK_SECRET" in resp["error"]
+
+
+def test_health_sanitizes_credentials_and_notes_ignore_external_symlinks(tmp_path: Path):
+    from atlas.notes import load_notes
+    from atlas.server import _sanitize_repo_url
+
+    assert (
+        _sanitize_repo_url("https://x-access-token:ghs_secret123@github.com/org/repo.git")
+        == "https://github.com/org/repo.git"
+    )
+    assert _sanitize_repo_url("https://github.com/org/repo.git") == "https://github.com/org/repo.git"
+    assert _sanitize_repo_url("/local/path/repo") == "/local/path/repo"
+
+    secret_file = tmp_path / "outside.md"
+    secret_file.write_text("# Secret\nshould not leak\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    notes_dir = repo / ".atlas" / "notes"
+    notes_dir.mkdir(parents=True)
+    (notes_dir / "valid.md").write_text("# Valid\nabout: app\n\ninside repo\n", encoding="utf-8")
+    (notes_dir / "leak.md").symlink_to(secret_file)
+
+    notes = load_notes(repo)
+    assert [n.title for n in notes] == ["Valid"]
+
+
+def test_webhook_form_urlencoded_and_size_limit(tmp_path: Path):
+    from urllib.parse import urlencode
+
+    from atlas.server import MAX_WEBHOOK_BYTES
+
+    bare, dev, _sha1 = _make_bare_and_dev_clone(tmp_path)
+    tracker = RepoTracker(str(bare), branch="main", workdir=tmp_path / "server-workdir")
+    repo_path = tracker.ensure_cloned()
+    secret = "form-secret-key"
+    app, _atlas = build_http_app(repo_path, tracker=tracker, webhook_secret=secret, host="127.0.0.1")
+
+    port = _free_port()
+    with _RunningServer(app, port):
+        # Oversized body should be rejected with 413 before signature check
+        oversized = b"x" * (MAX_WEBHOOK_BYTES + 1)
+        code, _resp = _http_json(
+            f"http://127.0.0.1:{port}/webhook",
+            method="POST",
+            body=oversized,
+            headers={"Content-Type": "application/json"},
+        )
+        assert code == 413
+
+        # GitHub default form-urlencoded push delivery should trigger reindex
+        (dev / "form_pushed.py").write_text("def from_form_webhook():\n    return 42\n", encoding="utf-8")
+        _git("add", "form_pushed.py", cwd=dev)
+        _git("commit", "-m", "Add form_pushed.py", cwd=dev)
+        _git("push", "origin", "main", cwd=dev)
+        sha2 = _git("rev-parse", "HEAD", cwd=dev)
+
+        form_body = urlencode({"payload": json.dumps({"ref": "refs/heads/main"})}).encode("utf-8")
+        sig = "sha256=" + hmac.new(secret.encode("utf-8"), form_body, hashlib.sha256).hexdigest()
+        code, resp = _http_json(
+            f"http://127.0.0.1:{port}/webhook",
+            method="POST",
+            body=form_body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-Hub-Signature-256": sig,
+            },
+        )
+        assert code == 200
+        assert resp["updated"] is True
+        assert resp["commit"] == sha2
+
+
+def test_tracker_reclones_on_url_change_and_switches_branches(tmp_path: Path):
+    r1 = tmp_path / "repo1"
+    r1.mkdir()
+    bare1, dev1, _ = _make_bare_and_dev_clone(r1)
+    # Create a second branch on bare1
+    _git("checkout", "-b", "release", cwd=dev1)
+    (dev1 / "release_only.py").write_text("def release_fn():\n    return True\n", encoding="utf-8")
+    _git("add", "release_only.py", cwd=dev1)
+    _git("commit", "-m", "Add release_only.py", cwd=dev1)
+    _git("push", "origin", "release", cwd=dev1)
+
+    workdir = tmp_path / "shared-workdir"
+    tracker_main = RepoTracker(str(bare1), branch="main", workdir=workdir)
+    tracker_main.ensure_cloned()
+    assert not (workdir / "release_only.py").exists()
+
+    # Switching branch on the same single-branch checkout must succeed
+    tracker_release = RepoTracker(str(bare1), branch="release", workdir=workdir)
+    tracker_release.ensure_cloned()
+    assert (workdir / "release_only.py").exists()
+
+    # Reconfiguring to a different repo URL on the same workdir must reclone
+    r2 = tmp_path / "repo2"
+    r2.mkdir()
+    bare2, dev2, _ = _make_bare_and_dev_clone(r2)
+    (dev2 / "repo2_only.py").write_text("def repo2_fn():\n    return 2\n", encoding="utf-8")
+    _git("add", "repo2_only.py", cwd=dev2)
+    _git("commit", "-m", "Add repo2_only.py", cwd=dev2)
+    _git("push", "origin", "main", cwd=dev2)
+
+    tracker_other = RepoTracker(str(bare2), branch="main", workdir=workdir)
+    tracker_other.ensure_cloned()
+    assert (workdir / "repo2_only.py").exists()
+    assert not (workdir / "release_only.py").exists()
