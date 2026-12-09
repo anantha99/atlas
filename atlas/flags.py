@@ -106,7 +106,7 @@ def load_flags(repo: Path, *, only_open: bool = False) -> list[Flag]:
         except (OSError, ValueError, RuntimeError):
             continue
 
-        for raw_line in text.splitlines():
+        for raw_line in text.split("\n"):
             s = raw_line.strip()
             if not s:
                 continue
