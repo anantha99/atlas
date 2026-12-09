@@ -62,7 +62,7 @@ class OpenAICompatClient:
             )
 
         if not resolved_base:
-            if used_env == "OPENROUTER_API_KEY":
+            if used_env == "OPENROUTER_API_KEY" or (used_env in ("ATLAS_BENCH_API_KEY", "explicit") and "/" in model):
                 resolved_base = OPENROUTER_BASE_URL
             elif used_env == "OPENAI_API_KEY" and "/" in model:
                 raise RuntimeError(
