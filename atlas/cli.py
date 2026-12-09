@@ -46,7 +46,22 @@ def cmd_query(args: argparse.Namespace) -> None:
         print(getattr(item, "text", item))
 
 
+def _run_bench(bench_args: list[str]) -> None:
+    try:
+        from harness.runner import bench_main
+    except ImportError as exc:
+        raise SystemExit(
+            "Benchmark dependencies not installed. Run: pip install -e '.[bench]'"
+        ) from exc
+    bench_main(bench_args)
+
+
 def main(argv: list[str] | None = None) -> None:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] == "bench":
+        _run_bench(raw[1:])
+        return
+
     p = argparse.ArgumentParser(prog="atlas", description="A map of your codebase, over MCP.")
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -66,7 +81,9 @@ def main(argv: list[str] | None = None) -> None:
     c.add_argument("args", nargs="*")
     c.set_defaults(fn=cmd_query)
 
-    ns = p.parse_args(argv)
+    sub.add_parser("bench", help="run the 4-arm issue replay benchmark")
+
+    ns = p.parse_args(raw)
     ns.fn(ns)
 
 

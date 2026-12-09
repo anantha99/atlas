@@ -142,7 +142,7 @@ Atlas ships with short skills that assume the map exists and do nothing else
 2. **Harness** — replay solved issues: check out the commit before the fix, give
    an agent the issue + Atlas, compare to the merged PR. Four arms: cheap model,
    cheap + Atlas, frontier, frontier + Atlas. Also measure tokens until the
-   first correct file is touched. Dev set: `pallets/flask`, `google/gson`.
+   first correct file is touched. Dev set: `pallets/flask`, `google/gson`. *(done)*
 3. **Server** — one Atlas per repo, tracking the remote, reindexing on push;
    every agent on the team connects to the same endpoint.
 4. **Knowledge factory** — working agents flag missing or wrong knowledge instead
@@ -154,14 +154,32 @@ Atlas ships with short skills that assume the map exists and do nothing else
    multi-repo system reads as one map.
 6. **Requirements** — ingest requirement trackers and map them to code.
 
-## Measured results and planned evaluation
+## Measured results
 
-**Indexing only.** Initial Phase 1 runs reported Flask (84 files, 0.4 s)
-and Gson (266 files, 0.6 s). These are single-run indexing observations,
-not a standardized benchmark. The self-index demo above is reproducible.
+**Indexing.** Initial Phase 1 runs reported Flask (84 files, 0.4 s) and Gson
+(266 files, 0.6 s). The self-index demo above is reproducible.
 
-**Planned.** The four-arm issue-replay harness is not implemented. There
-are no task success, token savings, or model cost results yet.
+**Four-arm issue replay (Flask 2-task pilot).** Run via
+`atlas bench --tasks bench/tasks/flask.yaml --arms all --limit 2 --max-turns 16`
+using OpenRouter (`deepseek/deepseek-v4.1-flash` and `anthropic/claude-sonnet-5.5`).
+Full JSONL and per-task breakdown: [bench/results/flask.md](bench/results/flask.md).
+
+| Arm | Model | Pass | File F1 | Avg tokens | Tokens to 1st gold file | Avg wall (s) |
+|---|---|---:|---:|---:|---:|---:|
+| `cheap` | `deepseek/deepseek-v4.1-flash` | 0/2 | 0.00 | 132,581 | 6,823 | 31.2 |
+| `cheap+atlas` | `deepseek/deepseek-v4.1-flash` | 0/2 | 0.00 | 129,450 | 9,966 | 82.5 |
+| `frontier` | `anthropic/claude-sonnet-5.5` | 2/2 | 0.83 | 31,972 | 3,603 | 21.4 |
+| `frontier+atlas` | `anthropic/claude-sonnet-5.5` | 2/2 | 0.83 | 35,384 | 6,352 | 22.2 |
+
+To reproduce or run the full suites (`bench/tasks/flask.yaml`, `bench/tasks/gson.yaml`):
+
+```bash
+pip install -e '.[bench]'
+export OPENROUTER_API_KEY=...
+atlas bench --tasks bench/tasks/flask.yaml --arms all --limit 2
+# Or without API keys (stub model, also covered in CI):
+atlas bench --tasks bench/tasks/flask.yaml --arms all --limit 1 --dry-run
+```
 
 ## License
 
