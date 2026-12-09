@@ -10,6 +10,7 @@ from typing import Any
 
 SKIP_DIRS = {".git", ".atlas", "__pycache__", ".venv", "venv", "node_modules", "target", ".tox"}
 MAX_TOOL_OUTPUT = 12_000
+_SENSITIVE_ENV_TOKENS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
 
 
 def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
@@ -19,7 +20,11 @@ def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
 
 
 def build_cmd_env(workdir: Path) -> dict[str, str]:
-    env = os.environ.copy()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not any(tok in k.upper() for tok in _SENSITIVE_ENV_TOKENS)
+    }
     src_dir = workdir / "src"
     if src_dir.is_dir():
         existing = env.get("PYTHONPATH", "")
