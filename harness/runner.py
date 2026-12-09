@@ -35,6 +35,14 @@ from .tools import WorkspaceTools, build_cmd_env
 
 ALL_ARMS = ("cheap", "cheap+atlas", "frontier", "frontier+atlas")
 SKILL_PATH = Path(__file__).resolve().parent.parent / "skills" / "fix-issue" / "SKILL.md"
+_FALLBACK_ATLAS_SKILL = (
+    "# Fix an issue with Atlas\n"
+    "1. Call atlas_overview first to learn the modules.\n"
+    "2. Call atlas_search with 2-4 words from the issue and read any team notes.\n"
+    "3. Call atlas_symbol on the top 1-3 candidates, then read only those files/lines.\n"
+    "4. Before editing a symbol, call atlas_dependents to check callers.\n"
+    "5. Apply the minimal fix and run tests."
+)
 
 
 def resolve_arms(raw: str) -> list[str]:
@@ -139,8 +147,9 @@ def _system_prompt(use_atlas: bool) -> str:
         "Use the provided tools to locate the bug, edit the minimal necessary source files, "
         "and verify your fix with tests. Stop once the fix is applied and verified."
     )
-    if use_atlas and SKILL_PATH.is_file():
-        return base + "\n\n" + SKILL_PATH.read_text(encoding="utf-8")
+    if use_atlas:
+        skill_text = SKILL_PATH.read_text(encoding="utf-8") if SKILL_PATH.is_file() else _FALLBACK_ATLAS_SKILL
+        return base + "\n\n" + skill_text
     return base
 
 
