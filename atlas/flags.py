@@ -67,14 +67,23 @@ def write_flag(
         agent=(agent.strip() if agent and agent.strip() else None),
     )
 
+    repo_root = repo.resolve()
     d = repo / FLAGS_DIR
     d.mkdir(parents=True, exist_ok=True)
-    path = d / FLAGS_FILE
+    resolved_dir = d.resolve()
+    try:
+        resolved_dir.relative_to(repo_root)
+    except ValueError as exc:
+        raise ValueError("Flags directory resolves outside the repository.") from exc
+
+    path = resolved_dir / FLAGS_FILE
+    if path.is_symlink():
+        raise ValueError("Refusing to write flags through a symlink.")
     line = json.dumps(asdict(flag), ensure_ascii=False) + "\n"
     with _WRITE_LOCK:
         with path.open("a", encoding="utf-8") as fh:
             fh.write(line)
-    return str(path.relative_to(repo)), flag
+    return str(path.relative_to(repo_root)), flag
 
 
 def load_flags(repo: Path, *, only_open: bool = False) -> list[Flag]:
