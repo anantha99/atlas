@@ -42,7 +42,7 @@ class OpenAICompatClient:
         from openai import OpenAI
 
         self.model = model
-        resolved_base = base_url or os.environ.get("ATLAS_BENCH_BASE_URL")
+        resolved_base = base_url or os.environ.get("ATLAS_BENCH_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
         if api_key:
             resolved_key = api_key
             used_env = "explicit"
