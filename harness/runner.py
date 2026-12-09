@@ -92,9 +92,15 @@ def prepare_checkout(repo: str, base_commit: str, cache_dir: Path, workdir: Path
     _git("checkout", "--quiet", base_commit, cwd=workdir)
 
 
-def git_modified_files(workdir: Path) -> list[str]:
-    out = _git("diff", "--name-only", cwd=workdir)
-    return [line.strip() for line in out.splitlines() if line.strip() and not line.startswith(".atlas/")]
+def git_modified_files(workdir: Path, base_commit: str) -> list[str]:
+    changed = _git("diff", "--name-only", base_commit, cwd=workdir)
+    untracked = _git("ls-files", "--others", "--exclude-standard", cwd=workdir)
+    files = {
+        line.strip()
+        for line in (changed.splitlines() + untracked.splitlines())
+        if line.strip() and not line.strip().startswith(".atlas/")
+    }
+    return sorted(files)
 
 
 def run_verification_tests(
@@ -273,7 +279,7 @@ def run_single(
             _run_agent_loop(task, workdir, client, use_atlas=use_atlas, max_turns=max_turns)
         )
         tokens_to_first_gold = ws.tokens_to_first_gold_file
-        touched = git_modified_files(workdir)
+        touched = git_modified_files(workdir, task.base_commit)
         if skip_tests:
             tests_passed, test_exit_code = False, 0
         else:
