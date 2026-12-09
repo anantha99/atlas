@@ -80,8 +80,8 @@ def prepare_checkout(
     cache_dir: Path,
     workdir: Path,
     extra_commits: tuple[str, ...] = (),
-) -> None:
-    """Clone (cached) and check out `base_commit` into an isolated `workdir`."""
+) -> str:
+    """Clone (cached), check out `base_commit` into `workdir`, and return resolved HEAD SHA."""
     local_candidate = Path(repo)
     if local_candidate.exists():
         src = str(local_candidate.resolve())
@@ -108,6 +108,7 @@ def prepare_checkout(
         _git("clone", "--quiet", str(mirror), str(workdir))
 
     _git("checkout", "--quiet", base_commit, cwd=workdir)
+    return _git("rev-parse", "HEAD", cwd=workdir)
 
 
 def git_modified_files(workdir: Path, base_commit: str) -> list[str]:
@@ -294,12 +295,12 @@ def run_single(
 
     try:
         extra = (task.test_commit,) if task.test_commit else ()
-        prepare_checkout(task.repo, task.base_commit, cache_dir, workdir, extra_commits=extra)
+        base_sha = prepare_checkout(task.repo, task.base_commit, cache_dir, workdir, extra_commits=extra)
         ws, prompt_tok, comp_tok, turns = asyncio.run(
             _run_agent_loop(task, workdir, client, use_atlas=use_atlas, max_turns=max_turns)
         )
         tokens_to_first_gold = ws.tokens_to_first_gold_file
-        touched = git_modified_files(workdir, task.base_commit)
+        touched = git_modified_files(workdir, base_sha)
         if skip_tests:
             tests_passed, test_exit_code = False, 0
         else:
