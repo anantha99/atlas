@@ -14,6 +14,7 @@ dependencies = [
 [project.optional-dependencies]
 bench = [
     "openai>=1.0",
+    "pytest>=7,<9",
     "pyyaml>=6.0",
 ]
 
