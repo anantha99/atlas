@@ -39,7 +39,10 @@ def _parse(rel: str, text: str) -> Note:
 
 
 def load_notes(repo: Path) -> list[Note]:
-    d = (repo / NOTES_DIR).resolve()
+    try:
+        d = (repo / NOTES_DIR).resolve()
+    except (OSError, RuntimeError):
+        return []
     if not d.is_dir():
         return []
     repo_root = repo.resolve()
@@ -49,7 +52,7 @@ def load_notes(repo: Path) -> list[Note]:
             resolved = p.resolve()
             resolved.relative_to(d)
             notes.append(_parse(str(resolved.relative_to(repo_root)), resolved.read_text("utf-8", "replace")))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             pass
     return notes
 
