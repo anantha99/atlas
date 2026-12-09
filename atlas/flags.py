@@ -79,9 +79,16 @@ def write_flag(
     path = resolved_dir / FLAGS_FILE
     if path.is_symlink():
         raise ValueError("Refusing to write flags through a symlink.")
-    line = json.dumps(asdict(flag), ensure_ascii=False) + "\n"
+    line = (json.dumps(asdict(flag), ensure_ascii=False) + "\n").encode("utf-8")
     with _WRITE_LOCK:
-        with path.open("a", encoding="utf-8") as fh:
+        needs_newline = False
+        if path.exists() and path.stat().st_size > 0:
+            with path.open("rb") as rf:
+                rf.seek(-1, 2)
+                needs_newline = rf.read(1) != b"\n"
+        with path.open("ab") as fh:
+            if needs_newline:
+                fh.write(b"\n")
             fh.write(line)
     return str(path.relative_to(repo_root)), flag
 
