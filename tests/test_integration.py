@@ -125,3 +125,27 @@ def test_flags_write_list_and_overview_count(tmp_path: Path):
     )
     (tmp_path / ".atlas" / "flags" / "leak.jsonl").symlink_to(outside)
     assert all(f.id != "leak1" for f in load_flags(tmp_path))
+
+    # Unicode line separators (U+2028) and missing trailing newline do not hide records
+    _, uflag = write_flag(tmp_path, "stale", "doc.md", "line1\u2028line2")
+    raw = jsonl_path.read_bytes().rstrip(b"\n")
+    jsonl_path.write_bytes(raw)  # strip trailing newline before next append
+    _, after_flag = write_flag(tmp_path, "wrong", "doc.md", "esc \x1b[31mred\x1b[0m")
+
+    loaded_ids = {f.id for f in load_flags(tmp_path)}
+    assert uflag.id in loaded_ids
+    assert after_flag.id in loaded_ids
+
+    # Terminal escape sequences are sanitized in CLI output
+    listed_after = atlas("flags", "list", repo)
+    assert "\x1b[" not in listed_after
+    assert "\\x1b[31mred" in listed_after
+
+    # Symlinked flags.jsonl is rejected for writes
+    jsonl_path.unlink()
+    jsonl_path.symlink_to(outside)
+    try:
+        write_flag(tmp_path, "missing", "app.py", "should fail")
+        assert False, "expected ValueError for symlinked flags.jsonl"
+    except ValueError as exc:
+        assert "symlink" in str(exc)
