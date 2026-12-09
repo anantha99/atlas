@@ -63,7 +63,8 @@ class RepoTracker:
                     str(self.workdir),
                 )
             else:
-                _git("fetch", "origin", self.branch, cwd=self.workdir)
+                refspec = f"+refs/heads/{self.branch}:refs/remotes/origin/{self.branch}"
+                _git("fetch", "origin", refspec, cwd=self.workdir)
                 _git("checkout", "-B", self.branch, f"origin/{self.branch}", cwd=self.workdir)
             return self.workdir
 
@@ -71,7 +72,8 @@ class RepoTracker:
         """Fetch remote branch, advance checkout if new commits exist, and reindex."""
         with self._sync_lock:
             old_sha = _git("rev-parse", "HEAD", cwd=self.workdir)
-            _git("fetch", "origin", self.branch, cwd=self.workdir)
+            refspec = f"+refs/heads/{self.branch}:refs/remotes/origin/{self.branch}"
+            _git("fetch", "origin", refspec, cwd=self.workdir)
             new_sha = _git("rev-parse", f"origin/{self.branch}", cwd=self.workdir)
             updated = new_sha != old_sha
             if updated:
