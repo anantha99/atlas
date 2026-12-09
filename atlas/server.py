@@ -167,8 +167,14 @@ def build_server(
             return JSONResponse({"error": "Invalid webhook signature"}, status_code=401)
 
         try:
-            payload = json.loads(body.decode("utf-8")) if body else {}
-        except json.JSONDecodeError:
+            content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if content_type == "application/x-www-form-urlencoded":
+                form = parse_qs(body.decode("utf-8"), keep_blank_values=True)
+                raw_payload = (form.get("payload") or [""])[0]
+                payload = json.loads(raw_payload) if raw_payload else {}
+            else:
+                payload = json.loads(body.decode("utf-8")) if body else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
             return JSONResponse({"error": "Invalid JSON payload"}, status_code=400)
 
         ref = payload.get("ref") if isinstance(payload, dict) else None
