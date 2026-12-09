@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import shutil
 import subprocess
 import threading
 from pathlib import Path
@@ -44,6 +45,13 @@ class RepoTracker:
     def ensure_cloned(self) -> Path:
         with self._sync_lock:
             git_dir = self.workdir / ".git"
+            if git_dir.exists():
+                try:
+                    current_url = _git("remote", "get-url", "origin", cwd=self.workdir)
+                except subprocess.CalledProcessError:
+                    current_url = ""
+                if current_url != self.url:
+                    shutil.rmtree(self.workdir)
             if not git_dir.exists():
                 self.workdir.parent.mkdir(parents=True, exist_ok=True)
                 _git(
