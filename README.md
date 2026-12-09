@@ -12,6 +12,19 @@ tools. The agent asks Atlas *where* things are, then reads the files itself.
 Atlas is a map, not the territory. It does not run workflows, analyse logs, or
 write code. Those are agent skills; Atlas is what the skills consult.
 
+## Vision
+
+The goal is a self-updating knowledge factory that any open-source project can
+use to help coding agents build features and fix bugs. In
+[LangChain's knowledge factory model](https://www.langchain.com/blog/knowledge-factory),
+Atlas already has three starting pieces:
+
+- **Data-access guidance:** the code map tells agents where to look in the source.
+- **Domain knowledge:** `.atlas/notes/` holds project conventions, decisions, and gotchas.
+- **Skills:** `skills/` shows agents how to use the map to do the work.
+
+The map exists today; the feedback and curation loop is planned.
+
 ## Why
 
 A coding agent on an unfamiliar repo spends most of its tokens grepping and
@@ -132,10 +145,14 @@ Atlas ships with short skills that assume the map exists and do nothing else
    first correct file is touched. Dev set: `pallets/flask`, `google/gson`.
 3. **Server** — one Atlas per repo, tracking the remote, reindexing on push;
    every agent on the team connects to the same endpoint.
-4. **Peers** — each Atlas publishes a manifest (repo, exposed modules, endpoint);
+4. **Knowledge factory** — working agents flag missing or wrong knowledge instead
+   of rewriting it. A scheduled curator reviews flags, merged PRs, issues,
+   and agent run traces, then proposes updates to notes and skills for maintainers
+   to approve before merging.
+5. **Peers** — each Atlas publishes a manifest (repo, exposed modules, endpoint);
    an Atlas forwards queries for symbols it doesn't own to its peers, so a
    multi-repo system reads as one map.
-5. **Requirements** — ingest requirement trackers and map them to code.
+6. **Requirements** — ingest requirement trackers and map them to code.
 
 ## Measured results and planned evaluation
 
