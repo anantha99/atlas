@@ -1,5 +1,7 @@
 # Atlas
 
+[![CI](https://github.com/anantha99/atlas/actions/workflows/ci.yml/badge.svg)](https://github.com/anantha99/atlas/actions/workflows/ci.yml)
+
 **A map of any codebase, served over MCP, shared by everyone who works on it.**
 
 Atlas indexes a repository with tree-sitter into a small SQLite map — files,
@@ -10,14 +12,29 @@ tools. The agent asks Atlas *where* things are, then reads the files itself.
 Atlas is a map, not the territory. It does not run workflows, analyse logs, or
 write code. Those are agent skills; Atlas is what the skills consult.
 
+## Vision
+
+The goal is a self-updating knowledge factory that any open-source project can
+use to help coding agents build features and fix bugs. In
+[LangChain's knowledge factory model](https://www.langchain.com/blog/knowledge-factory),
+Atlas already has three starting pieces:
+
+- **Data-access guidance:** the code map tells agents where to look in the source.
+- **Domain knowledge:** `.atlas/notes/` holds project conventions, decisions, and gotchas.
+- **Skills:** `skills/` shows agents how to use the map to do the work.
+
+The map exists today; the feedback and curation loop is planned.
+
 ## Why
 
 A coding agent on an unfamiliar repo spends most of its tokens grepping and
 reading the wrong files. A map removes that. The bet: a cheap model with Atlas
 resolves issues about as well as a frontier model without it, at a fraction of
-the cost. The benchmark in the roadmap below is how we check.
+the cost. The benchmark in the roadmap below is how we plan to check.
 
 ## Install
+
+Requires Python 3.10+. The language pack may download grammars on first use.
 
 ```bash
 pip install -e .
@@ -43,6 +60,38 @@ Try a tool from the shell:
 atlas query path/to/repo atlas_search query="session cookie"
 ```
 
+## Demo: map Atlas itself
+
+From a fresh clone of this repository:
+
+```console
+$ python -m pip install .
+$ atlas index .
+8 indexed, 0 unchanged, 0 removed in 0.0s
+8 files, 910 loc, 63 symbols, 400 edges
+index: /home/ubuntu/repos/atlas/.atlas/index.db
+
+$ atlas query . atlas_search query=index_repo
+1 symbol hits for 'index_repo':
+- function index_repo  atlas/indexer.py:236
+
+$ atlas query . atlas_dependents name=index_repo
+4 dependents of 'index_repo':
+- import from (module level)  atlas/cli.py:11
+- call from cmd_index  atlas/cli.py:20
+- import from (module level)  atlas/server.py:15
+- call from Atlas.refresh  atlas/server.py:30
+
+$ atlas index .
+0 indexed, 8 unchanged, 0 removed in 0.0s
+8 files, 910 loc, 63 symbols, 400 edges
+index: /home/ubuntu/repos/atlas/.atlas/index.db
+```
+
+Search finds the definition; dependents points to the CLI and server callers.
+The second index skips every unchanged file. Paths, counts, and timings are
+from one local run and will vary with the checkout and machine.
+
 ## Tools
 
 | Tool | Answers |
@@ -58,7 +107,18 @@ Output is compact plain text, chosen for small models.
 
 ## How it works
 
-- **Any language.** One extractor over tree-sitter node *types*
+```mermaid
+flowchart LR
+    Source["Repository source"] --> Indexer["Tree-sitter indexer"]
+    Indexer --> DB["SQLite + FTS5"]
+    DB --> Tools["Atlas tools"]
+    Notes["Git-tracked Markdown notes"] <--> Tools
+    Tools <--> MCP["MCP server"] <--> Agent["Coding agent"]
+    Tools <--> CLI["atlas query"]
+    Agent -.->|reads matching files| Source
+```
+
+- **One extractor, many languages.** One extractor over tree-sitter node *types*
   (`class_declaration`, `function_definition`, `method_invocation`…), not a
   walker per language. Adding a language is one line in `EXTENSIONS`.
 - **Incremental.** Every file is hashed; a reindex re-parses only what changed.
@@ -85,15 +145,24 @@ Atlas ships with short skills that assume the map exists and do nothing else
    first correct file is touched. Dev set: `pallets/flask`, `google/gson`.
 3. **Server** — one Atlas per repo, tracking the remote, reindexing on push;
    every agent on the team connects to the same endpoint.
-4. **Peers** — each Atlas publishes a manifest (repo, exposed modules, endpoint);
+4. **Knowledge factory** — working agents flag missing or wrong knowledge instead
+   of rewriting it. A scheduled curator reviews flags, merged PRs, issues,
+   and agent run traces, then proposes updates to notes and skills for maintainers
+   to approve before merging.
+5. **Peers** — each Atlas publishes a manifest (repo, exposed modules, endpoint);
    an Atlas forwards queries for symbols it doesn't own to its peers, so a
    multi-repo system reads as one map.
-5. **Requirements** — ingest requirement trackers and map them to code.
+6. **Requirements** — ingest requirement trackers and map them to code.
 
-## Status
+## Measured results and planned evaluation
 
-Phase 1 verified on flask (84 files, 0.4 s) and gson (266 files, 0.6 s).
+**Indexing only.** Initial Phase 1 runs reported Flask (84 files, 0.4 s)
+and Gson (266 files, 0.6 s). These are single-run indexing observations,
+not a standardized benchmark. The self-index demo above is reproducible.
+
+**Planned.** The four-arm issue-replay harness is not implemented. There
+are no task success, token savings, or model cost results yet.
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)
