@@ -488,6 +488,23 @@ class StubCurator:
 
             slug = _slugify(f"{flg.kind}-{flg.target}")
             note_path = f"{NOTES_DIR}/{slug}.md"
+            read_root = inputs.overlay or inputs.repo
+            supersedes_path: str | None = None
+            if (
+                note_path not in existing_by_path
+                and note_path not in pending_by_path
+                and (read_root / note_path).exists()
+            ):
+                # Avoid overwriting a hidden/superseded note on disk
+                supersedes_path = note_path
+                suffix = _slugify(flg.id)[:12] or "new"
+                candidate = f"{NOTES_DIR}/{slug}-{suffix}.md"
+                counter = 2
+                while candidate in pending_by_path or (read_root / candidate).exists():
+                    candidate = f"{NOTES_DIR}/{slug}-{suffix}-{counter}.md"
+                    counter += 1
+                note_path = candidate
+
             conflict_msg: str | None = None
             if conflict_note is not None:
                 conflict_msg = (
@@ -519,8 +536,8 @@ class StubCurator:
                     sources=[cite],
                     verified_commit=inputs.head_sha,
                     status="active",
+                    supersedes=supersedes_path,
                 )
-                read_root = inputs.overlay or inputs.repo
                 if note_path in existing_by_path and (read_root / note_path).is_file():
                     prev = (read_root / note_path).read_text("utf-8", "replace").rstrip()
                     content = prev + f"\n\n- Update ({cite}): {flg.detail}\n"
