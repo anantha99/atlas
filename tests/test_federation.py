@@ -518,6 +518,16 @@ def test_hub_rejects_nested_slug_colliding_with_parent_reserved_route(tmp_path: 
             state_root=tmp_path / "state",
         )
 
+    # Deeper non-conflicting slugs (e.g. 'team/manifest/tools') do NOT intercept '/repos/team/manifest'
+    _, mounted = build_hub_app(
+        [
+            HubRepoSpec(slug="team", path=r1),
+            HubRepoSpec(slug="team/manifest/tools", path=r2),
+        ],
+        state_root=tmp_path / "state2",
+    )
+    assert sorted(mounted) == ["team", "team/manifest/tools"]
+
 
 def test_malformed_peer_url_does_not_break_manifest_or_peer_fallback(tmp_path: Path) -> None:
     """Malformed IPv6/port peer URLs do not crash manifest() or block subsequent valid peers."""

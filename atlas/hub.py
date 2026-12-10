@@ -33,20 +33,31 @@ from .server import Atlas, build_http_app
 from .tracker import RepoTracker, default_workdir_for
 
 _VALID_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
-_RESERVED_SUBROUTES = frozenset({"mcp", "manifest", "healthz", "peer", "webhook"})
+_RESERVED_EXACT_SUFFIXES: tuple[tuple[str, ...], ...] = (
+    ("mcp",),
+    ("manifest",),
+    ("healthz",),
+    ("webhook",),
+    ("peer",),
+    ("peer", "query"),
+)
 
 
 def _check_slug_conflicts(slugs: list[str]) -> None:
-    """Reject nested slugs that would shadow a parent slug's reserved sub-endpoints."""
+    """Reject nested slugs whose mount path would intercept a parent slug's reserved endpoints."""
     slug_set = set(slugs)
     for slug in slugs:
-        parts = slug.split("/")
+        parts = tuple(slug.split("/"))
         for idx in range(1, len(parts)):
             parent = "/".join(parts[:idx])
-            if parent in slug_set and parts[idx] in _RESERVED_SUBROUTES:
+            if parent not in slug_set:
+                continue
+            remainder = parts[idx:]
+            if remainder in _RESERVED_EXACT_SUFFIXES:
+                sub = "/".join(remainder)
                 raise ValueError(
                     f"Hub repo slug {slug!r} conflicts with reserved endpoint "
-                    f"'/repos/{parent}/{parts[idx]}' of parent slug {parent!r}."
+                    f"'/repos/{parent}/{sub}' of parent slug {parent!r}."
                 )
 
 
