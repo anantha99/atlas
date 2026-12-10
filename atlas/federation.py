@@ -52,7 +52,7 @@ def normalize_peer_base(url: str) -> str:
     return clean
 
 
-_URL_CRED_RE = re.compile(r"(https?://)[^/\s@]+@")
+_URL_CRED_RE = re.compile(r"(https?://)[^/\s@]+@", re.IGNORECASE)
 
 
 def sanitize_peer_url(url: str) -> str:

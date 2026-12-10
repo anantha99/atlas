@@ -542,7 +542,7 @@ def test_malformed_peer_url_does_not_break_manifest_or_peer_fallback(tmp_path: P
                 "spec_version: 1\n"
                 "repo: org/malformed\n"
                 "peers:\n"
-                "  - http://alice:secret@example.com:notaport\n"
+                "  - HTTP://alice:secret@example.com:notaport\n"
                 "  - http://[::1\n"
                 "  - hub://good-peer\n"
             ),
