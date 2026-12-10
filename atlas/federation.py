@@ -56,15 +56,18 @@ _URL_CRED_RE = re.compile(r"(https?://)[^/\s@]+@")
 
 
 def sanitize_peer_url(url: str) -> str:
-    """Strip any embedded userinfo (``user:pass@``) from an HTTP(S) peer URL."""
+    """Strip any embedded userinfo (``user:pass@``) from an HTTP(S) peer URL without raising."""
     clean = url.strip()
-    parsed = urllib.parse.urlparse(clean)
-    if parsed.scheme in ("http", "https") and (parsed.username is not None or parsed.password is not None):
-        host = parsed.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
-        return urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+    try:
+        parsed = urllib.parse.urlparse(clean)
+        if parsed.scheme in ("http", "https") and (parsed.username is not None or parsed.password is not None):
+            host = parsed.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+            return urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+    except ValueError:
+        return _URL_CRED_RE.sub(r"\1", clean)
     return clean
 
 
@@ -88,8 +91,12 @@ def _check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, url: st
 
 
 def _validate_http_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
     safe_url = sanitize_peer_url(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid peer URL: {safe_url!r}") from exc
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Peer URL must use http(s): {safe_url!r}")
     if parsed.username is not None or parsed.password is not None:
@@ -101,7 +108,7 @@ def _validate_http_url(url: str) -> str:
         if "disallowed address" in str(exc):
             raise
         try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
         except OSError:
             infos = []
         for info in infos:

@@ -517,3 +517,45 @@ def test_hub_rejects_nested_slug_colliding_with_parent_reserved_route(tmp_path: 
             ],
             state_root=tmp_path / "state",
         )
+
+
+def test_malformed_peer_url_does_not_break_manifest_or_peer_fallback(tmp_path: Path) -> None:
+    """Malformed IPv6/port peer URLs do not crash manifest() or block subsequent valid peers."""
+    from atlas.federation import PeerResult, query_peers
+    from atlas.server import Atlas
+
+    repo = _make_repo(
+        tmp_path / "malformed_repo",
+        {
+            "a.py": "def local():\n    return 1\n",
+            ".atlas/config.yaml": (
+                "spec_version: 1\n"
+                "repo: org/malformed\n"
+                "peers:\n"
+                "  - http://alice:secret@example.com:notaport\n"
+                "  - http://[::1\n"
+                "  - hub://good-peer\n"
+            ),
+        },
+    )
+    atlas = Atlas(repo, state_dir=tmp_path / "state")
+    atlas.refresh()
+    manifest = atlas.manifest()
+    assert "secret" not in json.dumps(manifest)
+    assert len(manifest["peers"]) == 3
+
+    outcome = query_peers(
+        atlas.config.peers,
+        "atlas_symbol",
+        {"name": "RemoteSym"},
+        self_id="org/malformed",
+        local_resolver=lambda peer, *_a: (
+            PeerResult(repo="good", peer_url=peer, found=True, text="def RemoteSym")
+            if peer == "hub://good-peer"
+            else None
+        ),
+    )
+    assert len(outcome.hits) == 1
+    assert outcome.hits[0].repo == "good"
+    assert len(outcome.unavailable) == 2
+    assert all("secret" not in u for u in outcome.unavailable)
