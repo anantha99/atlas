@@ -311,17 +311,18 @@ def validate_edit_path(repo: Path, rel_path: str) -> Path:
         )
 
     repo_root = repo.resolve()
+    cur = repo_root
+    for part in Path(norm).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to follow symlink in curator edit path: {rel_path!r}")
+
     target = repo_root / norm
-    if target.is_symlink():
-        raise ValueError(f"Refusing to edit symlink: {rel_path!r}")
-    parent = target.parent
-    check = parent
-    while not check.exists() and check != repo_root and check.parent != check:
-        check = check.parent
+    allowed_root = (repo_root / NOTES_DIR) if is_note else (repo_root / "skills")
     try:
-        check.resolve().relative_to(repo_root)
+        target.resolve().relative_to(allowed_root.resolve())
     except ValueError as exc:
-        raise ValueError(f"Curator edit path escapes repository: {rel_path!r}") from exc
+        raise ValueError(f"Curator edit path escapes allowlist root: {rel_path!r}") from exc
     return target
 
 
