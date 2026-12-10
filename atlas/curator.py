@@ -31,6 +31,7 @@ from .notes import NOTES_DIR, Note, load_notes
 DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
 DEFAULT_CURATOR_MODEL = "anthropic/claude-sonnet-5.5"
+DEFAULT_OPENAI_CURATOR_MODEL = "gpt-4o-mini"
 MAX_TRACE_LINES = 200
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 
@@ -543,22 +544,25 @@ def _resolve_llm_config(model: str | None = None) -> tuple[str, str, str]:
             "OPENROUTER_API_KEY, or OPENAI_API_KEY (or pass --stub)."
         )
 
-    chosen_model = (
+    explicit_model = (
         model
         or os.environ.get("ATLAS_CURATOR_MODEL")
         or os.environ.get("ATLAS_BENCH_FRONTIER_MODEL")
-        or DEFAULT_CURATOR_MODEL
     )
-
     explicit_url = os.environ.get("ATLAS_CURATOR_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+
     if explicit_url:
         base_url = explicit_url.rstrip("/")
+        chosen_model = explicit_model or DEFAULT_CURATOR_MODEL
     elif curator_key:
+        chosen_model = explicit_model or DEFAULT_CURATOR_MODEL
         base_url = DEFAULT_OPENROUTER_URL if "/" in chosen_model else DEFAULT_OPENAI_URL
     elif openrouter_key:
         base_url = DEFAULT_OPENROUTER_URL
+        chosen_model = explicit_model or DEFAULT_CURATOR_MODEL
     else:
         base_url = DEFAULT_OPENAI_URL
+        chosen_model = explicit_model or DEFAULT_OPENAI_CURATOR_MODEL
 
     return chosen_model, api_key, base_url
 
