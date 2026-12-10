@@ -25,8 +25,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from .config import AtlasConfig, load_config, resolve_overlay
 from .flags import FLAGS_DIR, FLAGS_FILE, Flag, load_flags, resolve_flags
-from .notes import NOTES_DIR, Note, load_notes
+from .notes import (
+    NOTES_DIR,
+    Note,
+    StaleNote,
+    detect_stale_notes,
+    format_note_markdown,
+    load_notes,
+)
 
 DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
@@ -54,6 +62,10 @@ class CurateInputs:
     notes: list[Note]
     skills: dict[str, str]  # relative path -> content
     since: str | None = None
+    overlay: Path | None = None
+    config: AtlasConfig = field(default_factory=AtlasConfig)
+    stale_notes: list[StaleNote] = field(default_factory=list)
+    head_sha: str | None = None
 
 
 @dataclass
@@ -210,20 +222,31 @@ def _local_git_changes(repo: Path, since: str | None, limit: int = 20) -> list[C
     return items
 
 
-def load_skills(repo: Path) -> dict[str, str]:
-    """Load existing ``skills/*/SKILL.md`` files safely within the repo."""
-    repo_root = repo.resolve()
-    skills_dir = repo_root / "skills"
-    if not skills_dir.is_dir():
+def _load_skills_from_root(root: Path) -> dict[str, str]:
+    root_resolved = root.resolve()
+    skills_dir = root_resolved / "skills"
+    if skills_dir.is_symlink() or not skills_dir.is_dir():
         return {}
     out: dict[str, str] = {}
     for p in sorted(skills_dir.glob("*/SKILL.md")):
         try:
+            if p.is_symlink() or p.parent.is_symlink():
+                continue
             resolved = p.resolve()
             resolved.relative_to(skills_dir.resolve())
-            out[str(resolved.relative_to(repo_root))] = resolved.read_text("utf-8", "replace")
+            out[str(resolved.relative_to(root_resolved))] = resolved.read_text("utf-8", "replace")
         except (OSError, ValueError, RuntimeError):
             continue
+    return out
+
+
+def load_skills(repo: Path, *, overlay: Path | str | None = None) -> dict[str, str]:
+    """Load existing ``skills/*/SKILL.md`` files from ``overlay`` (if any) and ``repo``."""
+    out: dict[str, str] = {}
+    ov = resolve_overlay(overlay)
+    if ov is not None and ov.is_dir():
+        out.update(_load_skills_from_root(ov))
+    out.update(_load_skills_from_root(repo))
     return out
 
 
@@ -257,14 +280,23 @@ def collect_inputs(
     since: str | None = None,
     traces_path: Path | None = None,
     offline: bool = False,
+    overlay: Path | str | None = None,
     trace_loader: Callable[[Path | None], list[dict[str, Any]]] | None = None,
 ) -> CurateInputs:
-    """Gather open flags, recent PRs/issues (or git commits), traces, notes, and skills."""
+    """Gather open flags, recent PRs/issues (or git commits), traces, notes, stale notes, and skills."""
     repo = repo.resolve()
+    ov = resolve_overlay(overlay)
+    config = load_config(repo, overlay=ov)
     flags = load_flags(repo, only_open=True)
-    notes = load_notes(repo)
-    skills = load_skills(repo)
+    notes = load_notes(repo, overlay=ov)
+    stale_notes = detect_stale_notes(repo, notes)
+    skills = load_skills(repo, overlay=ov)
     traces = (trace_loader or load_traces)(traces_path)
+
+    try:
+        head_sha: str | None = _git("rev-parse", "HEAD", cwd=repo)
+    except subprocess.CalledProcessError:
+        head_sha = None
 
     changes: list[ChangeItem] = []
     token = None if offline else (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
@@ -290,6 +322,10 @@ def collect_inputs(
         notes=notes,
         skills=skills,
         since=since,
+        overlay=ov,
+        config=config,
+        stale_notes=stale_notes,
+        head_sha=head_sha,
     )
 
 
@@ -378,10 +414,18 @@ def _detect_conflict(
 
 def validate_proposal(inputs: CurateInputs, proposal: CurateProposal) -> CurateProposal:
     """Enforce curator guardrails: path allowlist, mandatory citations, conflict warnings."""
+    repo_root = inputs.repo.resolve()
+    write_root = (inputs.overlay or inputs.repo).resolve()
+    using_overlay = write_root != repo_root
     open_ids = {f.id for f in inputs.flags}
     clean_edits: list[ProposedEdit] = []
     for edit in proposal.edits:
-        validate_edit_path(inputs.repo, edit.path)
+        validate_edit_path(write_root, edit.path)
+        if using_overlay and ((repo_root / edit.path).exists() or (repo_root / edit.path).is_symlink()):
+            raise ValueError(
+                f"Curator overlay edit for {edit.path} would be shadowed by an in-repo file; "
+                f"edit the source repository or use a distinct overlay path."
+            )
         citations = [c.strip() for c in edit.citations if isinstance(c, str) and c.strip()]
         if not citations:
             raise ValueError(f"Curator edit for {edit.path} is missing required source citations.")
@@ -408,13 +452,22 @@ class StubCurator:
         proposal = CurateProposal()
         existing_by_path = {n.path: n for n in inputs.notes}
         pending_by_path: dict[str, ProposedEdit] = {}
+        remapped_paths: dict[str, str] = {}
+
+        repo_root = inputs.repo.resolve()
+        read_root = (inputs.overlay or inputs.repo).resolve()
+        using_overlay = read_root != repo_root
 
         for flg in inputs.flags:
             cite = f"flag:{flg.id}"
             target_lower = flg.target.lower()
 
-            # Route skill flags to existing SKILL.md if present
-            if target_lower.startswith("skills/") and flg.target in inputs.skills:
+            # Route skill flags to existing SKILL.md if present (and not shadowed by in-repo when using overlay)
+            if (
+                target_lower.startswith("skills/")
+                and flg.target in inputs.skills
+                and not (using_overlay and (repo_root / flg.target).exists())
+            ):
                 addition = (
                     f"\n\n<!-- Curated from {cite} -->\n"
                     f"- Note ({flg.kind}): {flg.detail} (source: `{cite}`)\n"
@@ -450,7 +503,33 @@ class StubCurator:
                         break
 
             slug = _slugify(f"{flg.kind}-{flg.target}")
-            note_path = f"{NOTES_DIR}/{slug}.md"
+            base_path = f"{NOTES_DIR}/{slug}.md"
+            note_path = remapped_paths.get(base_path, base_path)
+            supersedes_path: str | None = None
+            shadowed_by_repo = using_overlay and (
+                (repo_root / note_path).exists() or (repo_root / note_path).is_symlink()
+            )
+            hidden_on_disk = (
+                note_path not in existing_by_path
+                and note_path not in pending_by_path
+                and (read_root / note_path).exists()
+            )
+            if note_path == base_path and (shadowed_by_repo or hidden_on_disk):
+                # Avoid overwriting a hidden/superseded note or creating a shadowed overlay note
+                if hidden_on_disk:
+                    supersedes_path = base_path
+                counter = 2
+                candidate = f"{NOTES_DIR}/{slug}-{counter}.md"
+                while (
+                    candidate in pending_by_path
+                    or (read_root / candidate).exists()
+                    or (using_overlay and ((repo_root / candidate).exists() or (repo_root / candidate).is_symlink()))
+                ):
+                    counter += 1
+                    candidate = f"{NOTES_DIR}/{slug}-{counter}.md"
+                remapped_paths[base_path] = candidate
+                note_path = candidate
+
             conflict_msg: str | None = None
             if conflict_note is not None:
                 conflict_msg = (
@@ -470,20 +549,22 @@ class StubCurator:
                     edit.conflict_warning = conflict_msg
             else:
                 title = f"{flg.target} ({flg.kind})"
-                lines = [
-                    f"# {title}",
-                    f"about: {flg.target}",
-                    "",
-                    flg.detail,
-                    "",
-                    f"Sources: {cite}",
-                ]
+                body_lines = [flg.detail, "", f"Sources: {cite}"]
                 if conflict_msg is not None:
-                    lines.extend(["", f"> **Conflict:** {conflict_msg}"])
+                    body_lines.extend(["", f"> **Conflict:** {conflict_msg}"])
 
-                content = "\n".join(lines) + "\n"
-                if note_path in existing_by_path:
-                    prev = (inputs.repo / note_path).read_text("utf-8", "replace").rstrip()
+                content = format_note_markdown(
+                    title,
+                    "\n".join(body_lines),
+                    [flg.target],
+                    kind="gotcha" if flg.kind in ("wrong", "stale") else "architecture",
+                    sources=[cite],
+                    verified_commit=inputs.head_sha,
+                    status="active",
+                    supersedes=supersedes_path,
+                )
+                if note_path in existing_by_path and (read_root / note_path).is_file():
+                    prev = (read_root / note_path).read_text("utf-8", "replace").rstrip()
                     content = prev + f"\n\n- Update ({cite}): {flg.detail}\n"
 
                 edit = ProposedEdit(
@@ -497,22 +578,67 @@ class StubCurator:
                 proposal.edits.append(edit)
             proposal.resolved_flag_ids.append(flg.id)
 
-        # If there were no open flags, summarize notable recent PRs/commits into one note
+        # Surface stale notes whose referenced files changed since verified_commit
+        for st in inputs.stale_notes:
+            if st.note.path in pending_by_path:
+                continue
+            if using_overlay and st.note.layer == "repo":
+                continue
+            cite = f"stale:{st.note.path}"
+            changed_desc = ", ".join(st.changed_files) if st.changed_files else st.reason
+            body = (
+                st.note.body.rstrip()
+                + f"\n\n> **Stale check ({cite}):** {st.reason}"
+                + (f" ({changed_desc})" if st.changed_files else "")
+                + ".\n"
+            )
+            sources = list(st.note.sources)
+            if cite not in sources:
+                sources.append(cite)
+            content = format_note_markdown(
+                st.note.title,
+                body,
+                st.note.tags or [st.note.title],
+                kind=st.note.kind,
+                sources=sources,
+                verified_commit=inputs.head_sha or st.note.verified_commit,
+                status="stale",
+                supersedes=st.note.supersedes,
+                meta=st.note.meta or None,
+            )
+            edit = ProposedEdit(
+                path=st.note.path,
+                content=content,
+                summary=f"Flag stale note {st.note.path} ({st.reason})",
+                citations=[cite],
+            )
+            pending_by_path[st.note.path] = edit
+            proposal.edits.append(edit)
+
+        # If there were no open flags or stale notes, summarize notable recent PRs/commits into one note
         if not proposal.edits and inputs.changes:
             top = inputs.changes[:5]
             cites = [c.source_id for c in top]
             bullets = [f"- {c.source_id}: {c.title}" for c in top]
-            content = "\n".join([
-                "# Recent repository changes",
-                "about: repo",
-                "",
-                *bullets,
-                "",
-                f"Sources: {', '.join(cites)}",
-            ]) + "\n"
+            content = format_note_markdown(
+                "Recent repository changes",
+                "\n".join([*bullets, "", f"Sources: {', '.join(cites)}"]),
+                ["repo"],
+                kind="architecture",
+                sources=cites,
+                verified_commit=inputs.head_sha,
+                status="active",
+            )
+            summary_path = f"{NOTES_DIR}/recent-changes.md"
+            if using_overlay and ((repo_root / summary_path).exists() or (repo_root / summary_path).is_symlink()):
+                summary_path = f"{NOTES_DIR}/recent-changes-overlay.md"
+                counter = 2
+                while (repo_root / summary_path).exists() or (repo_root / summary_path).is_symlink():
+                    summary_path = f"{NOTES_DIR}/recent-changes-overlay-{counter}.md"
+                    counter += 1
             proposal.edits.append(
                 ProposedEdit(
-                    path=f"{NOTES_DIR}/recent-changes.md",
+                    path=summary_path,
                     content=content,
                     summary=f"Summarize {len(top)} recent change(s)",
                     citations=cites,
@@ -575,25 +701,43 @@ class OpenAICompatCurator:
 
     def _build_prompt(self, inputs: CurateInputs) -> tuple[str, str]:
         system = (
-            "You are the Atlas Knowledge Factory curator. Given open flags, recent PRs/issues/commits, "
-            "optional run traces, and existing notes/skills, propose minimal, accurate updates to "
-            ".atlas/notes/*.md and skills/*/SKILL.md.\n"
+            "You are the Atlas Knowledge Factory curator. Given open flags, stale notes, recent PRs/issues/commits, "
+            "optional run traces, repository config (.atlas/config.yaml), and existing notes/skills, propose minimal, "
+            "accurate updates to .atlas/notes/*.md and skills/*/SKILL.md.\n"
             "Rules:\n"
             "1. Only edit paths matching '.atlas/notes/<slug>.md' or 'skills/<name>/SKILL.md'.\n"
-            "2. Every edit MUST cite at least one source ID (e.g. 'flag:<id>', 'pr:#<n>', 'issue:#<n>', 'commit:<sha>') "
-            "both in 'citations' and inside the note text.\n"
-            "3. Never silently contradict an existing note: if a flag or change conflicts with an existing note, "
+            "2. Format .atlas/notes/*.md with v1 YAML frontmatter (schema_version: 1, kind, about, sources, "
+            "verified_commit, status: active) followed by a Markdown heading and concise body.\n"
+            "3. Every edit MUST cite at least one source ID (e.g. 'flag:<id>', 'stale:<path>', 'pr:#<n>', "
+            "'issue:#<n>', 'commit:<sha>') both in 'citations' and inside the note.\n"
+            "4. Never silently contradict an existing note: if a flag or change conflicts with an existing note, "
             "set 'conflict_warning' and include a '> **Conflict:** ...' callout.\n"
-            "4. Put one-off noise in 'dropped' instead of bloating notes.\n"
-            "5. Respond with ONLY valid JSON matching:\n"
+            "5. Put one-off noise in 'dropped' instead of bloating notes.\n"
+            "6. Respond with ONLY valid JSON matching:\n"
             '{"edits": [{"path": "...", "content": "...", "summary": "...", "citations": ["..."], '
             '"conflict_warning": null}], "resolved_flag_ids": ["..."], '
             '"dropped": [{"source": "...", "reason": "..."}]}'
         )
         payload = {
+            "head_sha": inputs.head_sha,
+            "config": {
+                "repo": inputs.config.repo,
+                "note_kinds": list(inputs.config.allowed_note_kinds()),
+                "scopes": inputs.config.scopes,
+                "curator": inputs.config.curator,
+            },
             "open_flags": [
                 {"id": f.id, "kind": f.kind, "target": f.target, "detail": f.detail, "commit": f.commit}
                 for f in inputs.flags
+            ],
+            "stale_notes": [
+                {
+                    "path": st.note.path,
+                    "title": st.note.title,
+                    "reason": st.reason,
+                    "changed_files": st.changed_files,
+                }
+                for st in inputs.stale_notes
             ],
             "recent_changes": [
                 {"source_id": c.source_id, "title": c.title, "summary": c.summary}
@@ -601,7 +745,15 @@ class OpenAICompatCurator:
             ],
             "traces_sample": inputs.traces[:20],
             "existing_notes": [
-                {"path": n.path, "title": n.title, "tags": n.tags, "body": n.body[:400]}
+                {
+                    "path": n.path,
+                    "title": n.title,
+                    "kind": n.kind,
+                    "tags": n.tags,
+                    "verified_commit": n.verified_commit,
+                    "status": n.status,
+                    "body": n.body[:400],
+                }
                 for n in inputs.notes
             ],
             "existing_skills": {k: v[:800] for k, v in inputs.skills.items()},
@@ -676,13 +828,19 @@ def _build_flag_resolution_content(repo: Path, resolved_ids: list[str]) -> tuple
     return rel, before, before + prefix + appended
 
 
-def build_unified_diff(repo: Path, proposal: CurateProposal) -> str:
+def build_unified_diff(
+    repo: Path,
+    proposal: CurateProposal,
+    *,
+    write_root: Path | None = None,
+) -> str:
     """Compute a unified diff for all proposed edits and flag resolutions without mutating disk."""
-    repo_root = repo.resolve()
+    target_root = (write_root or repo).resolve()
+    same_repo = target_root == repo.resolve()
     chunks: list[str] = []
 
     for edit in proposal.edits:
-        target = repo_root / edit.path
+        target = target_root / edit.path
         before = target.read_text("utf-8", "replace") if target.is_file() else ""
         from_label = f"a/{edit.path}" if before else "/dev/null"
         diff = difflib.unified_diff(
@@ -695,35 +853,42 @@ def build_unified_diff(repo: Path, proposal: CurateProposal) -> str:
         if text:
             chunks.append(text)
 
-    flag_update = _build_flag_resolution_content(repo_root, proposal.resolved_flag_ids)
-    if flag_update is not None:
-        rel, before, after = flag_update
-        diff = difflib.unified_diff(
-            before.splitlines(keepends=True),
-            after.splitlines(keepends=True),
-            fromfile=f"a/{rel}" if before else "/dev/null",
-            tofile=f"b/{rel}",
-        )
-        text = "".join(diff)
-        if text:
-            chunks.append(text)
+    if same_repo:
+        flag_update = _build_flag_resolution_content(target_root, proposal.resolved_flag_ids)
+        if flag_update is not None:
+            rel, before, after = flag_update
+            diff = difflib.unified_diff(
+                before.splitlines(keepends=True),
+                after.splitlines(keepends=True),
+                fromfile=f"a/{rel}" if before else "/dev/null",
+                tofile=f"b/{rel}",
+            )
+            text = "".join(diff)
+            if text:
+                chunks.append(text)
 
     return "".join(chunks)
 
 
-def apply_proposal(repo: Path, proposal: CurateProposal) -> list[str]:
-    """Write validated edits and append-only flag resolutions to disk. Returns modified rel paths."""
+def apply_proposal(
+    repo: Path,
+    proposal: CurateProposal,
+    *,
+    write_root: Path | None = None,
+) -> list[str]:
+    """Write validated edits to ``write_root`` (default ``repo``) and resolve flags in ``repo``."""
     repo_root = repo.resolve()
+    target_root = (write_root or repo_root).resolve()
     touched: list[str] = []
 
     for edit in proposal.edits:
-        target = validate_edit_path(repo_root, edit.path)
+        target = validate_edit_path(target_root, edit.path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(edit.content, encoding="utf-8")
         touched.append(edit.path)
 
     rel = resolve_flags(repo_root, proposal.resolved_flag_ids)
-    if rel is not None:
+    if rel is not None and target_root == repo_root:
         touched.append(rel)
 
     return touched
@@ -761,7 +926,27 @@ def _open_branch_and_pr(
     *,
     base_branch: str = "main",
     prove_summary: str | None = None,
+    write_root: Path | None = None,
 ) -> tuple[str, str | None]:
+    repo_root = repo.resolve()
+    git_root = (write_root or repo).resolve()
+    if git_root != repo_root:
+        try:
+            overlay_top = Path(_git("rev-parse", "--show-toplevel", cwd=git_root)).resolve()
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"Overlay directory {git_root} is not inside a git repository; cannot open a curator PR."
+            ) from exc
+        try:
+            repo_top = Path(_git("rev-parse", "--show-toplevel", cwd=repo_root)).resolve()
+        except subprocess.CalledProcessError:
+            repo_top = repo_root
+        if overlay_top == repo_top:
+            raise RuntimeError(
+                f"Overlay directory {git_root} resolves to the source repository ({repo_top}); "
+                f"refusing to create a curator branch in the source repo."
+            )
+
     branch = f"atlas/curate-{int(time.time())}"
     if branch in PROTECTED_BRANCHES:
         raise RuntimeError(f"Refusing to push to protected branch: {branch}")
@@ -769,21 +954,21 @@ def _open_branch_and_pr(
     start_point = None
     for candidate in (f"origin/{base_branch}", base_branch):
         try:
-            _git("rev-parse", "--verify", candidate, cwd=repo)
+            _git("rev-parse", "--verify", candidate, cwd=git_root)
             start_point = candidate
             break
         except subprocess.CalledProcessError:
             continue
 
     if start_point:
-        _git("checkout", "-b", branch, start_point, cwd=repo)
+        _git("checkout", "-b", branch, start_point, cwd=git_root)
     else:
-        _git("checkout", "-b", branch, cwd=repo)
-    touched = apply_proposal(repo, proposal)
+        _git("checkout", "-b", branch, cwd=git_root)
+    touched = apply_proposal(repo, proposal, write_root=git_root)
     if not touched:
         return branch, None
 
-    _git("add", "--", *touched, cwd=repo)
+    _git("add", "--", *touched, cwd=git_root)
     _git(
         "commit",
         "--only",
@@ -791,16 +976,16 @@ def _open_branch_and_pr(
         f"atlas curate: update {len(proposal.edits)} knowledge file(s)",
         "--",
         *touched,
-        cwd=repo,
+        cwd=git_root,
     )
-    _git("push", "-u", "origin", branch, cwd=repo)
+    _git("push", "-u", "origin", branch, cwd=git_root)
 
     title = f"Atlas curator: {len(proposal.edits)} knowledge update(s)"
     body = format_pr_body(proposal, prove_summary=prove_summary)
 
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     try:
-        remote = _git("config", "--get", "remote.origin.url", cwd=repo)
+        remote = _git("config", "--get", "remote.origin.url", cwd=git_root)
     except subprocess.CalledProcessError:
         remote = ""
     slug = parse_github_repo(remote)
@@ -815,7 +1000,7 @@ def _open_branch_and_pr(
     # Fallback to gh CLI if authenticated
     proc = subprocess.run(
         ["gh", "pr", "create", "--base", base_branch, "--head", branch, "--title", title, "--body", body],
-        cwd=str(repo),
+        cwd=str(git_root),
         capture_output=True,
         text=True,
     )
@@ -834,6 +1019,7 @@ def run_curate(
     model: str | None = None,
     base_branch: str = "main",
     offline: bool = False,
+    overlay: Path | str | None = None,
     client: CuratorClient | None = None,
     trace_loader: Callable[[Path | None], list[dict[str, Any]]] | None = None,
     prove_fn: Callable[[Path, CurateProposal], str | None] | None = None,
@@ -844,12 +1030,14 @@ def run_curate(
         since=since,
         traces_path=traces_path,
         offline=offline or use_stub,
+        overlay=overlay,
         trace_loader=trace_loader,
     )
+    write_root = inputs.overlay or inputs.repo
     curator: CuratorClient = client or (StubCurator() if use_stub else OpenAICompatCurator(model=model))
     raw_proposal = curator.propose(inputs)
     proposal = validate_proposal(inputs, raw_proposal)
-    diff = build_unified_diff(inputs.repo, proposal)
+    diff = build_unified_diff(inputs.repo, proposal, write_root=write_root)
     prove_summary = prove_fn(inputs.repo, proposal) if (prove_fn and proposal.edits) else None
 
     if dry_run or not proposal.edits:
@@ -860,6 +1048,7 @@ def run_curate(
         proposal,
         base_branch=base_branch,
         prove_summary=prove_summary,
+        write_root=write_root,
     )
     return CurateResult(
         proposal=proposal,

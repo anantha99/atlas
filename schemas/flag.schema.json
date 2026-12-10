@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/anantha99/atlas/schemas/flag.schema.json",
+  "title": "Atlas Knowledge-Gap Flag Event (v1)",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["id", "kind", "target", "detail", "created_at", "status"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["missing", "wrong", "stale"] },
+        "target": { "type": "string", "minLength": 1 },
+        "detail": { "type": "string", "minLength": 1 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["open", "resolved"] },
+        "commit": { "type": ["string", "null"] },
+        "agent": { "type": ["string", "null"] }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["id", "status"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "enum": ["open", "resolved"] },
+        "resolved_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  ]
+}

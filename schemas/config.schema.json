@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/anantha99/atlas/schemas/config.schema.json",
+  "title": "Atlas Repository Config (v1)",
+  "type": "object",
+  "required": ["spec_version"],
+  "additionalProperties": false,
+  "properties": {
+    "spec_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "repo": {
+      "type": "string",
+      "minLength": 1
+    },
+    "note_kinds": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "scopes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "test_command": {
+      "type": "string",
+      "minLength": 1
+    },
+    "curator": {
+      "type": "object"
+    },
+    "meta": {
+      "type": "object"
+    }
+  }
+}

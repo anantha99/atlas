@@ -21,9 +21,10 @@ from mcp.server.mcpserver import Context, MCPServer
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from .config import AtlasConfig, load_config, resolve_overlay
 from .flags import load_flags, write_flag
 from .indexer import index_repo
-from .notes import load_notes, notes_about, write_note
+from .notes import detect_stale_notes, load_notes, notes_about, write_note
 from .store import Store, open_store
 from .tracker import RepoTracker
 
@@ -50,8 +51,14 @@ def _sanitize_repo_url(raw: str) -> str:
 
 
 class Atlas:
-    def __init__(self, repo: Path, tracker: RepoTracker | None = None):
+    def __init__(
+        self,
+        repo: Path,
+        tracker: RepoTracker | None = None,
+        overlay: Path | str | None = None,
+    ):
         self.repo = repo.resolve()
+        self.overlay = resolve_overlay(overlay)
         self.store = open_store(self.repo, DB_REL)
         self.lock = threading.Lock()
         self.tracker = tracker
@@ -80,8 +87,16 @@ class Atlas:
             return self.store.get_meta("git_sha")
 
     @property
+    def config(self) -> AtlasConfig:
+        return load_config(self.repo, overlay=self.overlay)
+
+    @property
     def notes(self):
-        return load_notes(self.repo)
+        return load_notes(self.repo, overlay=self.overlay)
+
+    @property
+    def stale_notes(self):
+        return detect_stale_notes(self.repo, self.notes)
 
     @property
     def open_flags(self):
@@ -119,12 +134,19 @@ def _client_name(ctx: Context | None) -> str | None:
     return env_agent.strip() if env_agent and env_agent.strip() else None
 
 
-def _fmt_notes(notes) -> str:
+def _fmt_notes(notes, stale_paths: set[str] | None = None) -> str:
     if not notes:
         return ""
+    stale = stale_paths or set()
     out = ["", "Team notes:"]
     for n in notes:
-        out.append(f"- [{n.title}] ({n.path}) {n.body[:300]}")
+        tags: list[str] = []
+        if n.kind and n.kind != "note":
+            tags.append(n.kind)
+        if n.path in stale or n.status == "stale":
+            tags.append("STALE")
+        prefix = f"[{', '.join(tags)}] " if tags else ""
+        out.append(f"- {prefix}[{n.title}] ({n.path}) {n.body[:300]}")
     return "\n".join(out)
 
 
@@ -149,8 +171,9 @@ def build_server(
     *,
     tracker: RepoTracker | None = None,
     webhook_secret: str | None = None,
+    overlay: Path | str | None = None,
 ) -> MCPServer:
-    atlas = Atlas(repo, tracker=tracker)
+    atlas = Atlas(repo, tracker=tracker, overlay=overlay)
     atlas.refresh()
     mcp = MCPServer("atlas", instructions=(
         "Atlas is a map of this codebase. Call atlas_overview first to learn the "
@@ -225,18 +248,25 @@ def build_server(
             remote = atlas.store.get_meta("git_remote") or atlas.repo
             sha = (atlas.store.get_meta("git_sha") or "?")[:12]
             mods = atlas.store.modules()[:25]
+        notes = atlas.notes
+        stale = detect_stale_notes(atlas.repo, notes)
+        stale_paths = {st.note.path for st in stale}
+        cfg = atlas.config
         out = [
             f"Repo: {remote}",
             f"Commit: {sha}",
             f"{s['files']} files, {s['loc']:,} lines, {s['symbols']:,} symbols, {s['edges']:,} edges",
             "Languages: " + ", ".join(f"{k} ({v})" for k, v in s["languages"].items()),
             f"Open flags: {len(atlas.open_flags)}",
-            "",
-            "Modules (by size):",
         ]
+        if stale:
+            out.append(f"Stale notes: {len(stale)}")
+        if cfg.scopes:
+            out.append("Scopes: " + ", ".join(cfg.scopes))
+        out.extend(["", "Modules (by size):"])
         for m in mods:
             out.append(f"- {m['module']}: {m['files']} files, {m['loc']:,} loc, {m['symbols']} symbols")
-        out.append(_fmt_notes(atlas.notes))
+        out.append(_fmt_notes(notes, stale_paths))
         return "\n".join(out)
 
     @mcp.tool()
@@ -321,11 +351,27 @@ def build_server(
         return "\n".join(out)
 
     @mcp.tool()
-    def atlas_note(title: str, body: str, about: list[str]) -> str:
+    def atlas_note(
+        title: str,
+        body: str,
+        about: list[str],
+        kind: str = "note",
+        sources: list[str] | None = None,
+    ) -> str:
         """Record a fact the code doesn't say (a convention, a gotcha, a
-        deprecation). Saved to .atlas/notes/ in the repo so the whole team
-        sees it. `about` lists the files, modules or symbols it concerns."""
-        rel = write_note(atlas.repo, title, body, about)
+        deprecation). Saved to .atlas/notes/ (or the configured overlay) so
+        the whole team sees it. `about` lists the files, modules or symbols
+        it concerns."""
+        rel = write_note(
+            atlas.repo,
+            title,
+            body,
+            about,
+            kind=kind,
+            sources=sources,
+            verified_commit=atlas.indexed_sha,
+            target_root=atlas.overlay,
+        )
         return f"Saved {rel}. Commit it so others get it."
 
     @mcp.tool()
@@ -352,9 +398,10 @@ def build_http_app(
     tracker: RepoTracker | None = None,
     webhook_secret: str | None = None,
     host: str = "127.0.0.1",
+    overlay: Path | str | None = None,
 ) -> tuple[Any, Atlas]:
     """Build the Starlette ASGI app exposing streamable HTTP MCP, /healthz, and /webhook."""
-    mcp = build_server(repo, tracker=tracker, webhook_secret=webhook_secret)
+    mcp = build_server(repo, tracker=tracker, webhook_secret=webhook_secret, overlay=overlay)
     atlas: Atlas = mcp._atlas  # type: ignore[attr-defined]
     app = mcp.streamable_http_app(host=host)
     return app, atlas
@@ -369,6 +416,7 @@ def serve_http(
     interval: float = 60.0,
     workdir: str | None = None,
     webhook_secret: str | None = None,
+    overlay: Path | str | None = None,
 ) -> None:
     import uvicorn
 
@@ -386,6 +434,7 @@ def serve_http(
         tracker=tracker,
         webhook_secret=webhook_secret,
         host=host,
+        overlay=overlay,
     )
     stop_event = tracker.start_polling(atlas, interval) if tracker is not None else None
     try:
@@ -404,6 +453,7 @@ def main(
     branch: str = "main",
     interval: float = 60.0,
     workdir: str | None = None,
+    overlay: Path | str | None = None,
 ) -> None:
     if http:
         serve_http(
@@ -413,13 +463,14 @@ def main(
             branch=branch,
             interval=interval,
             workdir=workdir,
+            overlay=overlay,
         )
         return
 
     if track:
         tracker = RepoTracker(track, branch=branch, workdir=Path(workdir) if workdir else None)
         path = tracker.ensure_cloned()
-        mcp = build_server(path, tracker=tracker)
+        mcp = build_server(path, tracker=tracker, overlay=overlay)
         stop_event = tracker.start_polling(mcp._atlas, interval)  # type: ignore[attr-defined]
         try:
             mcp.run(transport=transport)
@@ -428,4 +479,4 @@ def main(
         return
 
     path = Path(repo or os.environ.get("ATLAS_REPO") or ".")
-    build_server(path).run(transport=transport)
+    build_server(path, overlay=overlay).run(transport=transport)
