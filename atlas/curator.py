@@ -919,7 +919,25 @@ def _open_branch_and_pr(
     prove_summary: str | None = None,
     write_root: Path | None = None,
 ) -> tuple[str, str | None]:
+    repo_root = repo.resolve()
     git_root = (write_root or repo).resolve()
+    if git_root != repo_root:
+        try:
+            overlay_top = Path(_git("rev-parse", "--show-toplevel", cwd=git_root)).resolve()
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"Overlay directory {git_root} is not inside a git repository; cannot open a curator PR."
+            ) from exc
+        try:
+            repo_top = Path(_git("rev-parse", "--show-toplevel", cwd=repo_root)).resolve()
+        except subprocess.CalledProcessError:
+            repo_top = repo_root
+        if overlay_top == repo_top:
+            raise RuntimeError(
+                f"Overlay directory {git_root} resolves to the source repository ({repo_top}); "
+                f"refusing to create a curator branch in the source repo."
+            )
+
     branch = f"atlas/curate-{int(time.time())}"
     if branch in PROTECTED_BRANCHES:
         raise RuntimeError(f"Refusing to push to protected branch: {branch}")
