@@ -1,0 +1,260 @@
+"""Tests for Phase 5: multi-repo federation, manifests, loop guards, and hub mode."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import subprocess
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import uvicorn
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from atlas.hub import build_hub_app, load_hub_config
+from atlas.notes import write_note
+from atlas.server import build_http_app
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True)
+
+
+def _make_repo(path: Path, files: dict[str, str]) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-b", "main")
+    _git(path, "config", "user.name", "Test")
+    _git(path, "config", "user.email", "test@example.com")
+    for rel, content in files.items():
+        p = path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    _git(path, "add", ".")
+    _git(path, "commit", "-m", "initial")
+    return path
+
+
+class _LoopbackServer:
+    def __init__(self, app, port: int):
+        self.port = port
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"{self.base_url}/healthz", timeout=0.5) as resp:
+                    if resp.status == 200:
+                        return
+            except Exception:
+                time.sleep(0.05)
+        raise RuntimeError(f"Server on {self.base_url} did not start in time")
+
+    def stop(self) -> None:
+        self.server.should_exit = True
+        self.thread.join(timeout=5.0)
+
+
+def _get_json(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=5.0) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+async def _call_mcp(endpoint: str, tool: str, args: dict) -> str:
+    async with streamable_http_client(endpoint) as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
+            await session.initialize()
+            res = await session.call_tool(tool, args)
+            return "\n".join(getattr(c, "text", str(c)) for c in getattr(res, "content", res))
+
+
+def test_peer_federation_manifest_forwarding_and_unavailable(tmp_path: Path):
+    repo_b = _make_repo(
+        tmp_path / "repo_b",
+        {
+            "pkg_b/core.py": (
+                "def compute_token(secret: str) -> str:\n"
+                "    '''Generate a signed token.'''\n"
+                "    return secret[::-1]\n\n"
+                "def verify_token(tok: str) -> bool:\n"
+                "    return bool(compute_token(tok))\n"
+            ),
+            ".atlas/config.yaml": "spec_version: 1\nrepo: org/repo-b\nscopes: [auth]\n",
+        },
+    )
+    write_note(
+        repo_b,
+        "Token Invariant",
+        "compute_token must remain constant-time.",
+        ["compute_token", "pkg_b/core.py"],
+        kind="invariant",
+    )
+
+    port_b = _free_port()
+    app_b, _ = build_http_app(repo_b, host="127.0.0.1", peer_timeout=1.0)
+    srv_b = _LoopbackServer(app_b, port_b)
+    srv_b.start()
+
+    repo_a = _make_repo(
+        tmp_path / "repo_a",
+        {
+            "app/main.py": "from pkg_b.core import compute_token\n\ndef handle():\n    return compute_token('x')\n",
+            ".atlas/config.yaml": "spec_version: 1\nrepo: org/repo-a\n",
+            ".atlas/peers.yaml": f"peers:\n  - {srv_b.base_url}/manifest\n",
+        },
+    )
+    port_a = _free_port()
+    app_a, _ = build_http_app(repo_a, host="127.0.0.1", peer_timeout=1.0)
+    srv_a = _LoopbackServer(app_a, port_a)
+    srv_a.start()
+
+    try:
+        # 1. Manifest exposes v1 metadata and endpoints
+        manifest_b = _get_json(f"{srv_b.base_url}/manifest")
+        assert manifest_b["spec_version"] == 1
+        assert manifest_b["repo"] == "org/repo-b"
+        assert manifest_b["scopes"] == ["auth"]
+        assert manifest_b["note_count"] == 1
+        assert manifest_b["indexed_sha"]
+        assert manifest_b["endpoint"].endswith("/mcp")
+
+        # 2. atlas_symbol on A resolves B-only symbol + includes B's curated note
+        sym_text = asyncio.run(_call_mcp(f"{srv_a.base_url}/mcp", "atlas_symbol", {"name": "compute_token"}))
+        assert "[peer: org/repo-b]" in sym_text
+        assert "pkg_b/core.py" in sym_text
+        assert "Token Invariant" in sym_text
+
+        # 3. atlas_search on A falls back to B
+        search_text = asyncio.run(_call_mcp(f"{srv_a.base_url}/mcp", "atlas_search", {"query": "verify_token"}))
+        assert "[peer: org/repo-b]" in search_text
+        assert "verify_token" in search_text
+
+        # 4. atlas_dependents on A falls back to B for B-only symbol
+        deps_text = asyncio.run(_call_mcp(f"{srv_a.base_url}/mcp", "atlas_dependents", {"name": "verify_token"}))
+        assert "Nothing in the index" in deps_text  # verify_token has no callers
+
+        # 5. Stop B -> A reports clear peer unavailable message within timeout
+        srv_b.stop()
+        t0 = time.time()
+        unavail_text = asyncio.run(_call_mcp(f"{srv_a.base_url}/mcp", "atlas_symbol", {"name": "compute_token"}))
+        elapsed = time.time() - t0
+        assert "[peer unavailable]" in unavail_text
+        assert elapsed < 5.0
+    finally:
+        srv_a.stop()
+        srv_b.stop()
+
+
+def test_peer_loop_guard_terminates_cleanly(tmp_path: Path):
+    port_a = _free_port()
+    port_b = _free_port()
+
+    repo_a = _make_repo(
+        tmp_path / "loop_a",
+        {
+            "a.py": "def only_a():\n    return 1\n",
+            ".atlas/config.yaml": f"spec_version: 1\nrepo: org/loop-a\npeers:\n  - http://127.0.0.1:{port_b}\n",
+        },
+    )
+    repo_b = _make_repo(
+        tmp_path / "loop_b",
+        {
+            "b.py": "def only_b():\n    return 2\n",
+            ".atlas/config.yaml": f"spec_version: 1\nrepo: org/loop-b\npeers:\n  - http://127.0.0.1:{port_a}\n",
+        },
+    )
+
+    app_a, _ = build_http_app(repo_a, host="127.0.0.1", peer_timeout=1.5)
+    app_b, _ = build_http_app(repo_b, host="127.0.0.1", peer_timeout=1.5)
+    srv_a = _LoopbackServer(app_a, port_a)
+    srv_b = _LoopbackServer(app_b, port_b)
+    srv_a.start()
+    srv_b.start()
+
+    try:
+        t0 = time.time()
+        res = asyncio.run(_call_mcp(f"{srv_a.base_url}/mcp", "atlas_symbol", {"name": "nonexistent_xyz"}))
+        assert "No definition named 'nonexistent_xyz'" in res
+        assert time.time() - t0 < 5.0
+    finally:
+        srv_a.stop()
+        srv_b.stop()
+
+
+def test_single_server_multi_repo_hub_with_overlays_and_external_state(tmp_path: Path):
+    flask_repo = _make_repo(tmp_path / "flask", {"src/flask/app.py": "def create_app():\n    return None\n"})
+    werkzeug_repo = _make_repo(
+        tmp_path / "werkzeug",
+        {"src/werkzeug/wrappers.py": "class Request:\n    pass\n"},
+    )
+
+    flask_overlay = tmp_path / "overlays" / "flask"
+    (flask_overlay / ".atlas").mkdir(parents=True)
+    (flask_overlay / ".atlas" / "config.yaml").write_text(
+        "spec_version: 1\nrepo: pallets/flask\nscopes: [routing]\npeers:\n  - hub://pallets/werkzeug\n",
+        encoding="utf-8",
+    )
+
+    werkzeug_overlay = tmp_path / "overlays" / "werkzeug"
+    (werkzeug_overlay / ".atlas").mkdir(parents=True)
+    (werkzeug_overlay / ".atlas" / "config.yaml").write_text(
+        "spec_version: 1\nrepo: pallets/werkzeug\nscopes: [wrappers]\n",
+        encoding="utf-8",
+    )
+    write_note(
+        werkzeug_repo,
+        "Request Immutability",
+        "Request headers are immutable.",
+        ["Request", "src/werkzeug/wrappers.py"],
+        kind="invariant",
+        target_root=werkzeug_overlay,
+    )
+
+    state_root = tmp_path / "hub_state"
+    hub_yaml = tmp_path / "hub.yaml"
+    hub_yaml.write_text(
+        f"state_dir: {state_root}\n"
+        "repos:\n"
+        f"  - slug: pallets/flask\n    path: {flask_repo}\n    overlay: {flask_overlay}\n"
+        f"  - slug: pallets/werkzeug\n    path: {werkzeug_repo}\n    overlay: {werkzeug_overlay}\n",
+        encoding="utf-8",
+    )
+
+    specs = load_hub_config(hub_yaml)
+    app, _ = build_hub_app(specs, host="127.0.0.1")
+    port = _free_port()
+    srv = _LoopbackServer(app, port)
+    srv.start()
+
+    try:
+        # Upstream repos stayed 100% clean (no .atlas/ created inside them)
+        assert not (flask_repo / ".atlas").exists()
+        assert not (werkzeug_repo / ".atlas").exists()
+
+        # Root catalog lists both mounted repos
+        catalog = _get_json(f"{srv.base_url}/repos")
+        slugs = [r["repo"] for r in catalog["repos"]]
+        assert slugs == ["pallets/flask", "pallets/werkzeug"]
+
+        # Querying Flask over MCP resolves Werkzeug's Request + overlay note in-process via hub:// peer
+        text = asyncio.run(
+            _call_mcp(f"{srv.base_url}/repos/pallets/flask/mcp", "atlas_symbol", {"name": "Request"})
+        )
+        assert "[peer: pallets/werkzeug]" in text
+        assert "src/werkzeug/wrappers.py" in text
+        assert "Request Immutability" in text
+    finally:
+        srv.stop()

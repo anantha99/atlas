@@ -1,0 +1,205 @@
+"""Single-server multi-repo Atlas hub.
+
+Mounts multiple repositories (each with its own optional overlay, git tracker,
+and external state directory) behind one Starlette ASGI app:
+
+- ``GET /healthz`` — hub-level health check
+- ``GET /repos`` — catalog of all mounted repo manifests
+- ``/repos/<slug>/mcp`` — streamable HTTP MCP endpoint for ``<slug>``
+- ``/repos/<slug>/manifest`` — v1 manifest for ``<slug>``
+- ``/repos/<slug>/healthz`` — repo health check
+- ``/repos/<slug>/peer/query`` — peer query endpoint
+- ``/repos/<slug>/webhook`` — GitHub push webhook
+"""
+
+from __future__ import annotations
+
+import contextlib
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
+
+from .federation import DEFAULT_PEER_TIMEOUT, PeerResult
+from .server import Atlas, build_http_app
+from .tracker import RepoTracker
+
+_VALID_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+
+
+@dataclass
+class HubRepoSpec:
+    slug: str
+    path: Path | None = None
+    track: str | None = None
+    branch: str = "main"
+    overlay: Path | None = None
+    state_dir: Path | None = None
+    webhook_secret: str | None = None
+
+
+@dataclass
+class MountedRepo:
+    spec: HubRepoSpec
+    atlas: Atlas
+    app: Any
+    tracker: RepoTracker | None = None
+
+
+def _validate_slug(slug: str) -> str:
+    clean = slug.strip().strip("/")
+    if not clean or ".." in clean.split("/") or not _VALID_SLUG_RE.match(clean):
+        raise ValueError(f"Invalid hub repo slug: {slug!r}")
+    return clean
+
+
+def _resolve_maybe_relative(raw: str | None, base_dir: Path) -> Path | None:
+    if not raw or not str(raw).strip():
+        return None
+    p = Path(str(raw).strip()).expanduser()
+    if not p.is_absolute():
+        p = base_dir / p
+    return p.resolve()
+
+
+def load_hub_config(config_path: Path) -> list[HubRepoSpec]:
+    """Load a multi-repo hub YAML manifest."""
+    cfg_path = config_path.expanduser().resolve()
+    raw = yaml.safe_load(cfg_path.read_text("utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Hub config must be a YAML mapping: {cfg_path}")
+
+    base_dir = cfg_path.parent
+    default_state = _resolve_maybe_relative(raw.get("state_dir"), base_dir)
+    entries = raw.get("repos")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"Hub config must define a non-empty 'repos' list: {cfg_path}")
+
+    specs: list[HubRepoSpec] = []
+    seen_slugs: set[str] = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError("Each entry in 'repos' must be a YAML mapping.")
+        slug = _validate_slug(str(item.get("slug") or ""))
+        if slug in seen_slugs:
+            raise ValueError(f"Duplicate repo slug in hub config: {slug!r}")
+        seen_slugs.add(slug)
+
+        repo_path = _resolve_maybe_relative(item.get("path"), base_dir)
+        track_url = str(item["track"]).strip() if isinstance(item.get("track"), str) and item["track"].strip() else None
+        if repo_path is None and track_url is None:
+            raise ValueError(f"Hub repo {slug!r} must specify 'path' or 'track'.")
+
+        overlay_path = _resolve_maybe_relative(item.get("overlay"), base_dir)
+        state_path = _resolve_maybe_relative(item.get("state_dir"), base_dir)
+        if state_path is None and default_state is not None:
+            state_path = default_state / slug.replace("/", "__")
+
+        branch = str(item.get("branch") or "main").strip() or "main"
+        secret = str(item["webhook_secret"]) if isinstance(item.get("webhook_secret"), str) else None
+        specs.append(
+            HubRepoSpec(
+                slug=slug,
+                path=repo_path,
+                track=track_url,
+                branch=branch,
+                overlay=overlay_path,
+                state_dir=state_path,
+                webhook_secret=secret,
+            )
+        )
+    return specs
+
+
+def build_hub_app(
+    specs: list[HubRepoSpec],
+    *,
+    host: str = "127.0.0.1",
+    webhook_secret: str | None = None,
+    state_root: Path | None = None,
+    peer_timeout: float = DEFAULT_PEER_TIMEOUT,
+) -> tuple[Starlette, dict[str, MountedRepo]]:
+    """Build a single Starlette ASGI app serving multiple Atlas repos."""
+    mounted: dict[str, MountedRepo] = {}
+
+    def _local_peer_resolver(
+        peer_url: str,
+        tool: str,
+        args: dict[str, Any],
+        visited: set[str],
+        hops: int,
+    ) -> PeerResult | None:
+        if not peer_url.startswith("hub://"):
+            return None
+        target_slug = peer_url[len("hub://"):].strip().strip("/")
+        target = mounted.get(target_slug)
+        if target is None:
+            return PeerResult(
+                repo=target_slug,
+                peer_url=peer_url,
+                found=False,
+                error=f"hub repo {target_slug!r} not found",
+            )
+        res = target.atlas.handle_peer_query(tool, args, visited=visited, hops=hops)
+        res.peer_url = peer_url
+        return res
+
+    routes: list[Any] = []
+    for spec in specs:
+        slug = _validate_slug(spec.slug)
+        tracker: RepoTracker | None = None
+        if spec.track:
+            tracker = RepoTracker(spec.track, branch=spec.branch, workdir=spec.path)
+            repo_path = tracker.ensure_cloned()
+        elif spec.path is not None:
+            repo_path = spec.path
+        else:
+            raise ValueError(f"Hub repo {slug!r} missing path and track.")
+
+        state_dir = spec.state_dir
+        if state_dir is None and state_root is not None:
+            state_dir = state_root.resolve() / slug.replace("/", "__")
+
+        prefix = f"/repos/{slug}"
+        sub_app, atlas = build_http_app(
+            repo_path,
+            tracker=tracker,
+            webhook_secret=spec.webhook_secret if spec.webhook_secret is not None else webhook_secret,
+            host=host,
+            overlay=spec.overlay,
+            state_dir=state_dir,
+            endpoint_prefix=prefix,
+            peer_timeout=peer_timeout,
+            local_peer_resolver=_local_peer_resolver,
+        )
+        mounted[slug] = MountedRepo(spec=spec, atlas=atlas, app=sub_app, tracker=tracker)
+        routes.append(Mount(prefix, app=sub_app))
+
+    async def hub_healthz(_request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok", "repos": len(mounted), "slugs": sorted(mounted)})
+
+    async def hub_repos(request: Request) -> JSONResponse:
+        base = str(request.base_url).rstrip("/")
+        return JSONResponse(
+            {"repos": [mounted[s].atlas.manifest(base_url=base) for s in sorted(mounted)]}
+        )
+
+    routes.insert(0, Route("/repos", hub_repos, methods=["GET"]))
+    routes.insert(0, Route("/healthz", hub_healthz, methods=["GET"]))
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette):
+        async with contextlib.AsyncExitStack() as stack:
+            for item in mounted.values():
+                sub_lifespan = getattr(item.app.router, "lifespan_context", None)
+                if sub_lifespan is not None:
+                    await stack.enter_async_context(sub_lifespan(item.app))
+            yield
+
+    return Starlette(routes=routes, lifespan=lifespan), mounted

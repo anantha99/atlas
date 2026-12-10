@@ -17,6 +17,7 @@ import yaml
 
 SPEC_VERSION = 1
 CONFIG_REL = ".atlas/config.yaml"
+PEERS_REL = ".atlas/peers.yaml"
 DEFAULT_NOTE_KINDS: tuple[str, ...] = (
     "architecture",
     "decision",
@@ -32,6 +33,7 @@ class AtlasConfig:
     repo: str | None = None
     note_kinds: tuple[str, ...] = DEFAULT_NOTE_KINDS
     scopes: list[str] = field(default_factory=list)
+    peers: list[str] = field(default_factory=list)
     test_command: str | None = None
     curator: dict[str, Any] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
@@ -57,7 +59,34 @@ def resolve_overlay(overlay: Path | str | None = None) -> Path | None:
     return Path(text).expanduser().resolve()
 
 
-def _load_yaml_under(root: Path, rel: str) -> dict[str, Any] | None:
+def resolve_state_dir(state_dir: Path | str | None = None) -> Path | None:
+    """Resolve an external state/cache dir for ``index.db`` and runtime flags."""
+    raw = state_dir if state_dir is not None else os.environ.get("ATLAS_STATE_DIR")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return Path(text).expanduser().resolve()
+
+
+def _parse_peer_entries(raw: Any) -> list[str]:
+    entries = raw.get("peers") if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        return []
+    out: list[str] = []
+    for item in entries:
+        url: str | None = None
+        if isinstance(item, str):
+            url = item.strip()
+        elif isinstance(item, dict) and isinstance(item.get("url"), str):
+            url = item["url"].strip()
+        if url and url not in out:
+            out.append(url)
+    return out
+
+
+def _load_yaml_any_under(root: Path, rel: str) -> Any:
     root_resolved = root.resolve()
     cur = root_resolved
     for part in Path(rel).parts:
@@ -72,9 +101,13 @@ def _load_yaml_under(root: Path, rel: str) -> dict[str, Any] | None:
     except (OSError, ValueError, RuntimeError):
         return None
     try:
-        data = yaml.safe_load(resolved.read_text("utf-8", "replace"))
+        return yaml.safe_load(resolved.read_text("utf-8", "replace"))
     except (OSError, yaml.YAMLError):
         return None
+
+
+def _load_yaml_under(root: Path, rel: str) -> dict[str, Any] | None:
+    data = _load_yaml_any_under(root, rel)
     return data if isinstance(data, dict) else None
 
 
@@ -106,6 +139,12 @@ def _apply_raw(cfg: AtlasConfig, raw: dict[str, Any], source: str) -> None:
     if isinstance(raw_scopes, list):
         cfg.scopes = [str(s).strip() for s in raw_scopes if isinstance(s, str) and str(s).strip()]
 
+    raw_peers = _parse_peer_entries(raw.get("peers"))
+    if raw_peers:
+        for p in raw_peers:
+            if p not in cfg.peers:
+                cfg.peers.append(p)
+
     if isinstance(raw.get("test_command"), str) and raw["test_command"].strip():
         cfg.test_command = raw["test_command"].strip()
 
@@ -134,9 +173,17 @@ def load_config(repo: Path, *, overlay: Path | str | None = None) -> AtlasConfig
         raw_ov = _load_yaml_under(ov, CONFIG_REL)
         if raw_ov is not None:
             _apply_raw(cfg, raw_ov, str(ov / CONFIG_REL))
+        ov_peers = _parse_peer_entries(_load_yaml_any_under(ov, PEERS_REL))
+        for p in ov_peers:
+            if p not in cfg.peers:
+                cfg.peers.append(p)
 
     raw_repo = _load_yaml_under(repo, CONFIG_REL)
     if raw_repo is not None:
         _apply_raw(cfg, raw_repo, CONFIG_REL)
+    repo_peers = _parse_peer_entries(_load_yaml_any_under(repo, PEERS_REL))
+    for p in repo_peers:
+        if p not in cfg.peers:
+            cfg.peers.append(p)
 
     return cfg

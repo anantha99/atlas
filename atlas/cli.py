@@ -12,13 +12,15 @@ from .curator import format_pr_body, run_curate
 from .flags import load_flags
 from .indexer import index_repo
 from .notes import detect_stale_notes, load_notes
+from .config import resolve_state_dir
 from .server import DB_REL, build_server, main as serve_main
 from .store import Store, open_store
 
 
 def cmd_index(args: argparse.Namespace) -> None:
     repo = Path(args.repo).resolve()
-    store = open_store(repo, DB_REL)
+    state_root = resolve_state_dir(args.state_dir) or repo
+    store = open_store(state_root, DB_REL)
     t = time.time()
     res = index_repo(repo, store)
     s = store.stats()
@@ -38,6 +40,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
         interval=args.interval,
         workdir=args.workdir,
         overlay=args.overlay,
+        state_dir=args.state_dir,
+        repos_config=args.repos,
     )
 
 
@@ -79,7 +83,7 @@ def cmd_query(args: argparse.Namespace) -> None:
             print(text)
         return
 
-    server = build_server(Path(args.repo), overlay=args.overlay)
+    server = build_server(Path(args.repo), overlay=args.overlay, state_dir=args.state_dir)
     result = asyncio.run(server.call_tool(args.tool, kwargs))
     for item in getattr(result, "content", result):
         print(getattr(item, "text", item))
@@ -212,17 +216,20 @@ def main(argv: list[str] | None = None) -> None:
 
     a = sub.add_parser("index", help="build or refresh the index")
     a.add_argument("repo", nargs="?", default=".")
+    a.add_argument("--state-dir", default=None, help="store index.db outside the repo (keeps unadopted repos clean)")
     a.set_defaults(fn=cmd_index)
 
     b = sub.add_parser("serve", help="run the MCP server (stdio by default, or --http :PORT)")
     b.add_argument("repo", nargs="?", default=".")
     b.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])
-    b.add_argument("--http", default=None, metavar="[HOST]:PORT", help="serve streamable HTTP MCP, /healthz, and /webhook")
+    b.add_argument("--http", default=None, metavar="[HOST]:PORT", help="serve streamable HTTP MCP, /healthz, /manifest, and /webhook")
     b.add_argument("--track", default=None, metavar="GIT_URL", help="clone and track a remote git repo")
     b.add_argument("--branch", default="main", help="branch to track with --track (default: main)")
     b.add_argument("--interval", type=float, default=60.0, help="poll interval in seconds with --track (0 to disable)")
     b.add_argument("--workdir", default=None, help="local checkout directory for --track")
     b.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    b.add_argument("--state-dir", default=None, help="store index.db and runtime flags outside the repo")
+    b.add_argument("--repos", default=None, metavar="HUB_YAML", help="serve multiple repos from one HTTP hub manifest")
     b.set_defaults(fn=cmd_serve)
 
     c = sub.add_parser("query", help="call a tool directly: atlas query . atlas_search query='session cookie'")
@@ -230,6 +237,7 @@ def main(argv: list[str] | None = None) -> None:
     c.add_argument("tool")
     c.add_argument("args", nargs="*")
     c.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    c.add_argument("--state-dir", default=None, help="external state directory for index.db and flags")
     c.set_defaults(fn=cmd_query)
 
     n = sub.add_parser("notes", help="inspect curated notes and check for staleness")
