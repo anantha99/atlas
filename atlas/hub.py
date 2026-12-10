@@ -160,7 +160,7 @@ def build_hub_app(
         return res
 
     effective_state_root = state_root.resolve() if state_root is not None else resolve_state_dir(None)
-    routes: list[Any] = []
+    mount_entries: list[tuple[str, Mount]] = []
     for spec in specs:
         slug = _validate_slug(spec.slug)
         tracker: RepoTracker | None = None
@@ -198,7 +198,12 @@ def build_hub_app(
             local_peer_resolver=_local_peer_resolver,
         )
         mounted[slug] = MountedRepo(spec=spec, atlas=atlas, app=sub_app, tracker=tracker)
-        routes.append(Mount(prefix, app=sub_app))
+        mount_entries.append((slug, Mount(prefix, app=sub_app)))
+
+    # Match deeper/more-specific slugs first so parent slugs (e.g. 'pallets')
+    # do not shadow nested slugs (e.g. 'pallets/flask').
+    mount_entries.sort(key=lambda item: (-len(item[0].split("/")), -len(item[0])))
+    routes: list[Any] = [mount for _, mount in mount_entries]
 
     async def hub_healthz(_request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok", "repos": len(mounted), "slugs": sorted(mounted)})

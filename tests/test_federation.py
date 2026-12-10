@@ -349,3 +349,39 @@ def test_hub_tracked_branches_use_separate_checkouts(tmp_path: Path) -> None:
     assert not m_main.atlas.query_symbol("only_on_v2")[0]
     assert m_v2.atlas.query_symbol("only_on_v2")[0]
     assert not m_v2.atlas.query_symbol("only_on_main")[0]
+
+
+def test_hub_parent_slug_does_not_shadow_nested_slug(tmp_path: Path) -> None:
+    """Mounting 'pallets' before 'pallets/flask' still routes '/repos/pallets/flask/manifest'."""
+    from atlas.hub import HubRepoSpec
+
+    parent_repo = _make_repo(
+        tmp_path / "parent",
+        {
+            "p.py": "def parent_fn():\n    return 1\n",
+            ".atlas/config.yaml": "spec_version: 1\nrepo: pallets\n",
+        },
+    )
+    child_repo = _make_repo(
+        tmp_path / "child",
+        {
+            "c.py": "def child_fn():\n    return 2\n",
+            ".atlas/config.yaml": "spec_version: 1\nrepo: pallets/flask\n",
+        },
+    )
+    app, _ = build_hub_app(
+        [
+            HubRepoSpec(slug="pallets", path=parent_repo),
+            HubRepoSpec(slug="pallets/flask", path=child_repo),
+        ],
+        state_root=tmp_path / "state",
+    )
+    srv = _LoopbackServer(app, _free_port())
+    srv.start()
+    try:
+        m_parent = _get_json(f"{srv.base_url}/repos/pallets/manifest")
+        m_child = _get_json(f"{srv.base_url}/repos/pallets/flask/manifest")
+        assert m_parent["repo"] == "pallets"
+        assert m_child["repo"] == "pallets/flask"
+    finally:
+        srv.stop()
