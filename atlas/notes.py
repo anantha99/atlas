@@ -384,10 +384,16 @@ def write_note(
     except ValueError as exc:
         raise ValueError("Notes directory resolves outside repository root.") from exc
 
+    repo_root = repo.resolve()
+    repo_notes_dir = repo_root / NOTES_DIR if base != repo_root else None
     slug = "".join(c if c.isalnum() else "-" for c in title.lower()).strip("-")[:60] or "note"
     p = resolved_dir / f"{slug}.md"
     n = 2
-    while p.exists() or p.is_symlink():
+    while (
+        p.exists()
+        or p.is_symlink()
+        or (repo_notes_dir is not None and ((repo_notes_dir / p.name).exists() or (repo_notes_dir / p.name).is_symlink()))
+    ):
         p = resolved_dir / f"{slug}-{n}.md"
         n += 1
 

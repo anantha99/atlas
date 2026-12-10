@@ -414,11 +414,18 @@ def _detect_conflict(
 
 def validate_proposal(inputs: CurateInputs, proposal: CurateProposal) -> CurateProposal:
     """Enforce curator guardrails: path allowlist, mandatory citations, conflict warnings."""
-    write_root = inputs.overlay or inputs.repo
+    repo_root = inputs.repo.resolve()
+    write_root = (inputs.overlay or inputs.repo).resolve()
+    using_overlay = write_root != repo_root
     open_ids = {f.id for f in inputs.flags}
     clean_edits: list[ProposedEdit] = []
     for edit in proposal.edits:
         validate_edit_path(write_root, edit.path)
+        if using_overlay and ((repo_root / edit.path).exists() or (repo_root / edit.path).is_symlink()):
+            raise ValueError(
+                f"Curator overlay edit for {edit.path} would be shadowed by an in-repo file; "
+                f"edit the source repository or use a distinct overlay path."
+            )
         citations = [c.strip() for c in edit.citations if isinstance(c, str) and c.strip()]
         if not citations:
             raise ValueError(f"Curator edit for {edit.path} is missing required source citations.")
@@ -446,12 +453,20 @@ class StubCurator:
         existing_by_path = {n.path: n for n in inputs.notes}
         pending_by_path: dict[str, ProposedEdit] = {}
 
+        repo_root = inputs.repo.resolve()
+        read_root = (inputs.overlay or inputs.repo).resolve()
+        using_overlay = read_root != repo_root
+
         for flg in inputs.flags:
             cite = f"flag:{flg.id}"
             target_lower = flg.target.lower()
 
-            # Route skill flags to existing SKILL.md if present
-            if target_lower.startswith("skills/") and flg.target in inputs.skills:
+            # Route skill flags to existing SKILL.md if present (and not shadowed by in-repo when using overlay)
+            if (
+                target_lower.startswith("skills/")
+                and flg.target in inputs.skills
+                and not (using_overlay and (repo_root / flg.target).exists())
+            ):
                 addition = (
                     f"\n\n<!-- Curated from {cite} -->\n"
                     f"- Note ({flg.kind}): {flg.detail} (source: `{cite}`)\n"
@@ -488,19 +503,27 @@ class StubCurator:
 
             slug = _slugify(f"{flg.kind}-{flg.target}")
             note_path = f"{NOTES_DIR}/{slug}.md"
-            read_root = inputs.overlay or inputs.repo
             supersedes_path: str | None = None
-            if (
+            shadowed_by_repo = using_overlay and (
+                (repo_root / note_path).exists() or (repo_root / note_path).is_symlink()
+            )
+            hidden_on_disk = (
                 note_path not in existing_by_path
                 and note_path not in pending_by_path
                 and (read_root / note_path).exists()
-            ):
-                # Avoid overwriting a hidden/superseded note on disk
-                supersedes_path = note_path
+            )
+            if shadowed_by_repo or hidden_on_disk:
+                # Avoid overwriting a hidden/superseded note or creating a shadowed overlay note
+                if hidden_on_disk:
+                    supersedes_path = note_path
                 suffix = _slugify(flg.id)[:12] or "new"
                 candidate = f"{NOTES_DIR}/{slug}-{suffix}.md"
                 counter = 2
-                while candidate in pending_by_path or (read_root / candidate).exists():
+                while (
+                    candidate in pending_by_path
+                    or (read_root / candidate).exists()
+                    or (using_overlay and (repo_root / candidate).exists())
+                ):
                     candidate = f"{NOTES_DIR}/{slug}-{suffix}-{counter}.md"
                     counter += 1
                 note_path = candidate
@@ -556,6 +579,8 @@ class StubCurator:
         # Surface stale notes whose referenced files changed since verified_commit
         for st in inputs.stale_notes:
             if st.note.path in pending_by_path:
+                continue
+            if using_overlay and st.note.layer == "repo":
                 continue
             cite = f"stale:{st.note.path}"
             changed_desc = ", ".join(st.changed_files) if st.changed_files else st.reason
