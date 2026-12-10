@@ -747,8 +747,16 @@ def _open_branch_and_pr(
     if not touched:
         return branch, None
 
-    _git("add", *touched, cwd=repo)
-    _git("commit", "-m", f"atlas curate: update {len(proposal.edits)} knowledge file(s)", cwd=repo)
+    _git("add", "--", *touched, cwd=repo)
+    _git(
+        "commit",
+        "--only",
+        "-m",
+        f"atlas curate: update {len(proposal.edits)} knowledge file(s)",
+        "--",
+        *touched,
+        cwd=repo,
+    )
     _git("push", "-u", "origin", branch, cwd=repo)
 
     title = f"Atlas curator: {len(proposal.edits)} knowledge update(s)"
