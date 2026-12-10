@@ -266,11 +266,14 @@ def test_repeat_flag_preserves_superseded_note(tmp_path: Path):
         encoding="utf-8",
     )
 
-    write_flag(repo, "missing", "src/app.py", "New detail for app.py")
+    write_flag(repo, "missing", "src/app.py", "First detail for app.py")
+    write_flag(repo, "missing", "src/app.py", "Second detail for app.py")
     res = run_curate(repo, dry_run=True, use_stub=True)
     assert len(res.proposal.edits) == 1
     assert res.proposal.edits[0].path != ".atlas/notes/missing-src-app-py.md"
     assert "supersedes: .atlas/notes/missing-src-app-py.md" in res.proposal.edits[0].content
+    assert "First detail for app.py" in res.proposal.edits[0].content
+    assert "Second detail for app.py" in res.proposal.edits[0].content
 
 
 def test_overlay_shadowing_and_enclosing_repo_guards(tmp_path: Path):
@@ -318,4 +321,10 @@ def test_overlay_shadowing_and_enclosing_repo_guards(tmp_path: Path):
     )
     with pytest.raises(RuntimeError, match="resolves to the source repository"):
         _open_branch_and_pr(repo, good, write_root=nested_overlay)
+
+    # Overlay fallback recent-changes summary succeeds even if source repo already has recent-changes.md
+    (repo / ".atlas" / "notes" / "recent-changes.md").write_text("# Recent\nabout: repo\n\nOld.\n", encoding="utf-8")
+    res = run_curate(repo, overlay=overlay, dry_run=True, use_stub=True)
+    assert len(res.proposal.edits) == 1
+    assert res.proposal.edits[0].path == ".atlas/notes/recent-changes-overlay.md"
 
