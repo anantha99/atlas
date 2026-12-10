@@ -104,7 +104,10 @@ class Atlas:
 
     @property
     def config(self) -> AtlasConfig:
-        return load_config(self.repo, overlay=self.overlay)
+        trust_repo_peers = (self.tracker is None) or (
+            os.environ.get("ATLAS_ALLOW_REPO_PEERS", "").strip().lower() in ("1", "true", "yes")
+        )
+        return load_config(self.repo, overlay=self.overlay, trust_repo_peers=trust_repo_peers)
 
     @property
     def notes(self):

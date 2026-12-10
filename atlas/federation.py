@@ -11,7 +11,9 @@ Implements Phase 5 (Issue #6):
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -48,10 +50,44 @@ def normalize_peer_base(url: str) -> str:
     return clean
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so a peer cannot bounce Atlas to internal endpoints."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused ({msg})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, url: str) -> None:
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        raise ValueError(f"Peer URL resolves to disallowed address {ip}: {url!r}")
+
+
 def _validate_http_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Peer URL must use http(s): {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Peer URL must not embed credentials: {url!r}")
+    host = parsed.hostname
+    try:
+        _check_ip_allowed(ipaddress.ip_address(host), url)
+    except ValueError as exc:
+        if "disallowed address" in str(exc):
+            raise
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            addr = info[4][0]
+            try:
+                _check_ip_allowed(ipaddress.ip_address(addr), url)
+            except ValueError as ip_exc:
+                if "disallowed address" in str(ip_exc):
+                    raise
     return url
 
 
@@ -63,7 +99,7 @@ def fetch_peer_manifest(peer_url: str, *, timeout: float = DEFAULT_PEER_TIMEOUT)
         headers={"Accept": "application/json", "User-Agent": "atlas-federation/1"},
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8", "replace"))
     if not isinstance(data, dict):
         raise ValueError("Peer manifest did not return a JSON object.")
@@ -103,7 +139,7 @@ def query_single_peer(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         reason = getattr(exc, "reason", None) or str(exc)

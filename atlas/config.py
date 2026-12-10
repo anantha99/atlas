@@ -111,7 +111,13 @@ def _load_yaml_under(root: Path, rel: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _apply_raw(cfg: AtlasConfig, raw: dict[str, Any], source: str) -> None:
+def _apply_raw(
+    cfg: AtlasConfig,
+    raw: dict[str, Any],
+    source: str,
+    *,
+    include_peers: bool = True,
+) -> None:
     sv = raw.get("spec_version")
     if sv is not None:
         try:
@@ -139,11 +145,12 @@ def _apply_raw(cfg: AtlasConfig, raw: dict[str, Any], source: str) -> None:
     if isinstance(raw_scopes, list):
         cfg.scopes = [str(s).strip() for s in raw_scopes if isinstance(s, str) and str(s).strip()]
 
-    raw_peers = _parse_peer_entries(raw.get("peers"))
-    if raw_peers:
-        for p in raw_peers:
-            if p not in cfg.peers:
-                cfg.peers.append(p)
+    if include_peers:
+        raw_peers = _parse_peer_entries(raw.get("peers"))
+        if raw_peers:
+            for p in raw_peers:
+                if p not in cfg.peers:
+                    cfg.peers.append(p)
 
     if isinstance(raw.get("test_command"), str) and raw["test_command"].strip():
         cfg.test_command = raw["test_command"].strip()
@@ -161,18 +168,26 @@ def _apply_raw(cfg: AtlasConfig, raw: dict[str, Any], source: str) -> None:
     cfg.source_path = source
 
 
-def load_config(repo: Path, *, overlay: Path | str | None = None) -> AtlasConfig:
+def load_config(
+    repo: Path,
+    *,
+    overlay: Path | str | None = None,
+    trust_repo_peers: bool = True,
+) -> AtlasConfig:
     """Load ``.atlas/config.yaml`` from ``overlay`` (if any) and ``repo``.
 
     In-repo settings override overlay settings so upstream maintainers always
-    take precedence once they adopt Atlas in-repo.
+    take precedence once they adopt Atlas in-repo. When ``trust_repo_peers`` is
+    ``False`` (default for remotely tracked repos), outbound ``peers`` are only
+    loaded from the operator-controlled ``overlay`` so tracked repositories
+    cannot direct Atlas's outbound HTTP requests.
     """
     cfg = AtlasConfig()
     ov = resolve_overlay(overlay)
     if ov is not None and ov.is_dir():
         raw_ov = _load_yaml_under(ov, CONFIG_REL)
         if raw_ov is not None:
-            _apply_raw(cfg, raw_ov, str(ov / CONFIG_REL))
+            _apply_raw(cfg, raw_ov, str(ov / CONFIG_REL), include_peers=True)
         ov_peers = _parse_peer_entries(_load_yaml_any_under(ov, PEERS_REL))
         for p in ov_peers:
             if p not in cfg.peers:
@@ -180,10 +195,11 @@ def load_config(repo: Path, *, overlay: Path | str | None = None) -> AtlasConfig
 
     raw_repo = _load_yaml_under(repo, CONFIG_REL)
     if raw_repo is not None:
-        _apply_raw(cfg, raw_repo, CONFIG_REL)
-    repo_peers = _parse_peer_entries(_load_yaml_any_under(repo, PEERS_REL))
-    for p in repo_peers:
-        if p not in cfg.peers:
-            cfg.peers.append(p)
+        _apply_raw(cfg, raw_repo, CONFIG_REL, include_peers=trust_repo_peers)
+    if trust_repo_peers:
+        repo_peers = _parse_peer_entries(_load_yaml_any_under(repo, PEERS_REL))
+        for p in repo_peers:
+            if p not in cfg.peers:
+                cfg.peers.append(p)
 
     return cfg

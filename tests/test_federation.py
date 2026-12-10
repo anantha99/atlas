@@ -258,3 +258,37 @@ def test_single_server_multi_repo_hub_with_overlays_and_external_state(tmp_path:
         assert "Request Immutability" in text
     finally:
         srv.stop()
+
+
+def test_tracked_repo_peers_are_ignored_and_metadata_ip_rejected(tmp_path: Path) -> None:
+    """Tracked remote repos cannot direct outbound peer requests; link-local metadata IPs are blocked."""
+    from atlas.federation import query_single_peer
+    from atlas.tracker import RepoTracker
+
+    upstream = tmp_path / "upstream"
+    _make_repo(
+        upstream,
+        {
+            "app.py": "def local_fn():\n    return 1\n",
+            ".atlas/peers.yaml": "peers:\n  - http://169.254.169.254/latest\n",
+        },
+    )
+    overlay = tmp_path / "overlay"
+    (overlay / ".atlas").mkdir(parents=True)
+    (overlay / ".atlas" / "config.yaml").write_text(
+        "spec_version: 1\npeers:\n  - hub://trusted-peer\n",
+        encoding="utf-8",
+    )
+
+    tracker = RepoTracker(str(upstream), branch="main", workdir=tmp_path / "checkout")
+    checkout = tracker.ensure_cloned()
+    from atlas.server import Atlas
+
+    atlas = Atlas(checkout, tracker=tracker, overlay=overlay, state_dir=tmp_path / "state")
+    # Only operator-controlled overlay peers are loaded; tracked repo peers are ignored
+    assert atlas.config.peers == ["hub://trusted-peer"]
+
+    # Even if called directly, link-local metadata endpoints are rejected
+    res = query_single_peer("http://169.254.169.254", "atlas_symbol", {"name": "x"}, visited=[], hops=1)
+    assert not res.found
+    assert res.error and "disallowed address" in res.error
