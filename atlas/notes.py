@@ -268,18 +268,19 @@ def _changed_files_since(repo: Path, commit: str) -> list[str] | None:
 
 
 def _tag_matches_changed(tag: str, changed_files: list[str]) -> list[str]:
-    clean = tag.strip().lstrip("./")
+    clean = tag.strip().replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    clean = clean.lstrip("/")
     if not clean:
         return []
     matches: list[str] = []
     has_glob = any(ch in clean for ch in ("*", "?", "["))
-    looks_like_path = "/" in clean or "." in clean or has_glob
-    if not looks_like_path:
-        return []
+    prefix = clean.rstrip("/")
     for f in changed_files:
         if has_glob and fnmatch.fnmatch(f, clean):
             matches.append(f)
-        elif f == clean or f.startswith(clean.rstrip("/") + "/"):
+        elif f == prefix or f.startswith(prefix + "/"):
             matches.append(f)
     return matches
 
