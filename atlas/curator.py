@@ -406,6 +406,7 @@ class StubCurator:
     def propose(self, inputs: CurateInputs) -> CurateProposal:
         proposal = CurateProposal()
         existing_by_path = {n.path: n for n in inputs.notes}
+        pending_by_path: dict[str, ProposedEdit] = {}
 
         for flg in inputs.flags:
             cite = f"flag:{flg.id}"
@@ -413,19 +414,25 @@ class StubCurator:
 
             # Route skill flags to existing SKILL.md if present
             if target_lower.startswith("skills/") and flg.target in inputs.skills:
-                existing_skill = inputs.skills[flg.target].rstrip()
                 addition = (
                     f"\n\n<!-- Curated from {cite} -->\n"
                     f"- Note ({flg.kind}): {flg.detail} (source: `{cite}`)\n"
                 )
-                proposal.edits.append(
-                    ProposedEdit(
+                if flg.target in pending_by_path:
+                    edit = pending_by_path[flg.target]
+                    edit.content = edit.content.rstrip() + addition
+                    edit.citations.append(cite)
+                    edit.summary = f"Update {flg.target} from {', '.join(edit.citations)}"
+                else:
+                    existing_skill = inputs.skills[flg.target].rstrip()
+                    edit = ProposedEdit(
                         path=flg.target,
                         content=existing_skill + addition,
                         summary=f"Update {flg.target} from {cite}",
                         citations=[cite],
                     )
-                )
+                    pending_by_path[flg.target] = edit
+                    proposal.edits.append(edit)
                 proposal.resolved_flag_ids.append(flg.id)
                 continue
 
@@ -443,37 +450,50 @@ class StubCurator:
 
             slug = _slugify(f"{flg.kind}-{flg.target}")
             note_path = f"{NOTES_DIR}/{slug}.md"
-            title = f"{flg.target} ({flg.kind})"
-            lines = [
-                f"# {title}",
-                f"about: {flg.target}",
-                "",
-                flg.detail,
-                "",
-                f"Sources: {cite}",
-            ]
             conflict_msg: str | None = None
             if conflict_note is not None:
                 conflict_msg = (
                     f"Flag {flg.id} ({flg.kind}) contradicts existing note "
                     f"{conflict_note.path} ('{conflict_note.title}'); review both before merging."
                 )
-                lines.extend(["", f"> **Conflict:** {conflict_msg}"])
 
-            content = "\n".join(lines) + "\n"
-            if note_path in existing_by_path:
-                prev = (inputs.repo / note_path).read_text("utf-8", "replace").rstrip()
-                content = prev + f"\n\n- Update ({cite}): {flg.detail}\n"
+            if note_path in pending_by_path:
+                edit = pending_by_path[note_path]
+                extra = f"\n\n- Update ({cite}): {flg.detail}\n"
+                if conflict_msg and conflict_msg not in edit.content:
+                    extra += f"\n> **Conflict:** {conflict_msg}\n"
+                edit.content = edit.content.rstrip() + extra
+                edit.citations.append(cite)
+                edit.summary = f"Document {flg.target} from {', '.join(edit.citations)}"
+                if conflict_msg and not edit.conflict_warning:
+                    edit.conflict_warning = conflict_msg
+            else:
+                title = f"{flg.target} ({flg.kind})"
+                lines = [
+                    f"# {title}",
+                    f"about: {flg.target}",
+                    "",
+                    flg.detail,
+                    "",
+                    f"Sources: {cite}",
+                ]
+                if conflict_msg is not None:
+                    lines.extend(["", f"> **Conflict:** {conflict_msg}"])
 
-            proposal.edits.append(
-                ProposedEdit(
+                content = "\n".join(lines) + "\n"
+                if note_path in existing_by_path:
+                    prev = (inputs.repo / note_path).read_text("utf-8", "replace").rstrip()
+                    content = prev + f"\n\n- Update ({cite}): {flg.detail}\n"
+
+                edit = ProposedEdit(
                     path=note_path,
                     content=content,
                     summary=f"Document {flg.target} from {cite}",
                     citations=[cite],
                     conflict_warning=conflict_msg,
                 )
-            )
+                pending_by_path[note_path] = edit
+                proposal.edits.append(edit)
             proposal.resolved_flag_ids.append(flg.id)
 
         # If there were no open flags, summarize notable recent PRs/commits into one note
