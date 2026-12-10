@@ -452,6 +452,7 @@ class StubCurator:
         proposal = CurateProposal()
         existing_by_path = {n.path: n for n in inputs.notes}
         pending_by_path: dict[str, ProposedEdit] = {}
+        remapped_paths: dict[str, str] = {}
 
         repo_root = inputs.repo.resolve()
         read_root = (inputs.overlay or inputs.repo).resolve()
@@ -502,7 +503,8 @@ class StubCurator:
                         break
 
             slug = _slugify(f"{flg.kind}-{flg.target}")
-            note_path = f"{NOTES_DIR}/{slug}.md"
+            base_path = f"{NOTES_DIR}/{slug}.md"
+            note_path = remapped_paths.get(base_path, base_path)
             supersedes_path: str | None = None
             shadowed_by_repo = using_overlay and (
                 (repo_root / note_path).exists() or (repo_root / note_path).is_symlink()
@@ -512,20 +514,20 @@ class StubCurator:
                 and note_path not in pending_by_path
                 and (read_root / note_path).exists()
             )
-            if shadowed_by_repo or hidden_on_disk:
+            if note_path == base_path and (shadowed_by_repo or hidden_on_disk):
                 # Avoid overwriting a hidden/superseded note or creating a shadowed overlay note
                 if hidden_on_disk:
-                    supersedes_path = note_path
-                suffix = _slugify(flg.id)[:12] or "new"
-                candidate = f"{NOTES_DIR}/{slug}-{suffix}.md"
+                    supersedes_path = base_path
                 counter = 2
+                candidate = f"{NOTES_DIR}/{slug}-{counter}.md"
                 while (
                     candidate in pending_by_path
                     or (read_root / candidate).exists()
-                    or (using_overlay and (repo_root / candidate).exists())
+                    or (using_overlay and ((repo_root / candidate).exists() or (repo_root / candidate).is_symlink()))
                 ):
-                    candidate = f"{NOTES_DIR}/{slug}-{suffix}-{counter}.md"
                     counter += 1
+                    candidate = f"{NOTES_DIR}/{slug}-{counter}.md"
+                remapped_paths[base_path] = candidate
                 note_path = candidate
 
             conflict_msg: str | None = None
