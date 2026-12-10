@@ -32,6 +32,7 @@ class PeerResult:
     found: bool
     text: str = ""
     error: str | None = None
+    unavailable: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -151,7 +152,13 @@ def query_single_peer(
     repo_label = str(data.get("repo") or base)
     found = bool(data.get("found"))
     text = str(data.get("text") or "").strip()
-    return PeerResult(repo=repo_label, peer_url=base, found=found, text=text)
+    raw_unavail = data.get("unavailable")
+    unavailable = (
+        [str(u).strip() for u in raw_unavail if isinstance(u, str) and u.strip()]
+        if isinstance(raw_unavail, list)
+        else []
+    )
+    return PeerResult(repo=repo_label, peer_url=base, found=found, text=text, unavailable=unavailable)
 
 
 def query_peers(
@@ -192,6 +199,9 @@ def query_peers(
                     outcome.unavailable.append(f"{peer}: {local_res.error}")
                 elif local_res.found and local_res.text:
                     outcome.hits.append(local_res)
+                for u in local_res.unavailable:
+                    if u not in outcome.unavailable:
+                        outcome.unavailable.append(u)
                 continue
 
         res = query_single_peer(
@@ -206,6 +216,9 @@ def query_peers(
             outcome.unavailable.append(f"{res.peer_url}: {res.error}")
         elif res.found and res.text:
             outcome.hits.append(res)
+        for u in res.unavailable:
+            if u not in outcome.unavailable:
+                outcome.unavailable.append(u)
 
     return outcome
 

@@ -413,3 +413,41 @@ def test_external_state_flags_visible_to_cli_and_curator(tmp_path: Path, capsys)
     assert len(res.proposal.resolved_flag_ids) == 1
     assert res.proposal.edits
     assert "Document startup invariants" in res.diff
+
+
+def test_downstream_peer_unavailable_propagates_to_caller(tmp_path: Path) -> None:
+    """When A -> B misses locally and B's peer C is unreachable, A reports C as unavailable."""
+    dead_port = _free_port()
+    port_b = _free_port()
+    port_a = _free_port()
+
+    repo_b = _make_repo(
+        tmp_path / "repo_b",
+        {
+            "b.py": "def in_b():\n    return 2\n",
+            ".atlas/config.yaml": f"spec_version: 1\nrepo: org/b\npeers:\n  - http://127.0.0.1:{dead_port}\n",
+        },
+    )
+    repo_a = _make_repo(
+        tmp_path / "repo_a",
+        {
+            "a.py": "def in_a():\n    return 1\n",
+            ".atlas/config.yaml": f"spec_version: 1\nrepo: org/a\npeers:\n  - http://127.0.0.1:{port_b}\n",
+        },
+    )
+
+    app_b, _ = build_http_app(repo_b, host="127.0.0.1", peer_timeout=0.5)
+    app_a, _ = build_http_app(repo_a, host="127.0.0.1", peer_timeout=1.5)
+    srv_b = _LoopbackServer(app_b, port_b)
+    srv_a = _LoopbackServer(app_a, port_a)
+    srv_b.start()
+    srv_a.start()
+    try:
+        text = asyncio.run(
+            _call_mcp(f"{srv_a.base_url}/mcp", "atlas_symbol", {"name": "OnlyInDeadC"})
+        )
+        assert "[peer unavailable]" in text
+        assert str(dead_port) in text
+    finally:
+        srv_a.stop()
+        srv_b.stop()

@@ -172,6 +172,7 @@ class Atlas:
         *,
         visited: set[str] | None = None,
         hops: int = 0,
+        unavailable_out: list[str] | None = None,
     ) -> tuple[bool, str]:
         with self.lock:
             rows = self.store.search(query, limit)
@@ -194,6 +195,8 @@ class Atlas:
             timeout=self.peer_timeout,
             local_resolver=self.local_peer_resolver,
         )
+        if unavailable_out is not None and outcome.unavailable:
+            unavailable_out.extend(outcome.unavailable)
         if outcome.hits or outcome.unavailable:
             peer_text = format_peer_results(outcome)
             return bool(outcome.hits), f"0 local symbol hits for '{query}'.\n\n{peer_text}"
@@ -205,6 +208,7 @@ class Atlas:
         *,
         visited: set[str] | None = None,
         hops: int = 0,
+        unavailable_out: list[str] | None = None,
     ) -> tuple[bool, str]:
         with self.lock:
             rows = self.store.symbol(name)
@@ -242,6 +246,8 @@ class Atlas:
             timeout=self.peer_timeout,
             local_resolver=self.local_peer_resolver,
         )
+        if unavailable_out is not None and outcome.unavailable:
+            unavailable_out.extend(outcome.unavailable)
         if outcome.hits or outcome.unavailable:
             peer_text = format_peer_results(outcome)
             return bool(outcome.hits), peer_text
@@ -254,6 +260,7 @@ class Atlas:
         *,
         visited: set[str] | None = None,
         hops: int = 0,
+        unavailable_out: list[str] | None = None,
     ) -> tuple[bool, str]:
         with self.lock:
             rows = self.store.dependents(name, limit)
@@ -274,6 +281,8 @@ class Atlas:
             timeout=self.peer_timeout,
             local_resolver=self.local_peer_resolver,
         )
+        if unavailable_out is not None and outcome.unavailable:
+            unavailable_out.extend(outcome.unavailable)
         if outcome.hits or outcome.unavailable:
             peer_text = format_peer_results(outcome)
             return bool(outcome.hits), peer_text
@@ -287,26 +296,27 @@ class Atlas:
         visited: set[str] | None = None,
         hops: int = 1,
     ) -> PeerResult:
+        unavail: list[str] = []
         if tool == "atlas_symbol":
             name = str(args.get("name") or "").strip()
             if not name:
                 return PeerResult(repo=self.repo_id, peer_url="", found=False, text="")
-            found, text = self.query_symbol(name, visited=visited, hops=hops)
-            return PeerResult(repo=self.repo_id, peer_url="", found=found, text=text if found else "")
+            found, text = self.query_symbol(name, visited=visited, hops=hops, unavailable_out=unavail)
+            return PeerResult(repo=self.repo_id, peer_url="", found=found, text=text if found else "", unavailable=unavail)
         if tool == "atlas_search":
             query = str(args.get("query") or "").strip()
             limit = int(args.get("limit") or 15)
             if not query:
                 return PeerResult(repo=self.repo_id, peer_url="", found=False, text="")
-            found, text = self.query_search(query, limit=limit, visited=visited, hops=hops)
-            return PeerResult(repo=self.repo_id, peer_url="", found=found, text=text if found else "")
+            found, text = self.query_search(query, limit=limit, visited=visited, hops=hops, unavailable_out=unavail)
+            return PeerResult(repo=self.repo_id, peer_url="", found=found, text=text if found else "", unavailable=unavail)
         if tool == "atlas_dependents":
             name = str(args.get("name") or "").strip()
             limit = int(args.get("limit") or 30)
             if not name:
                 return PeerResult(repo=self.repo_id, peer_url="", found=False, text="")
-            found, text = self.query_dependents(name, limit=limit, visited=visited, hops=hops)
-            return PeerResult(repo=self.repo_id, peer_url="", found=found, text=text if found else "")
+            found, text = self.query_dependents(name, limit=limit, visited=visited, hops=hops, unavailable_out=unavail)
+            return PeerResult(repo=self.repo_id, peer_url="", found=found, text=text if found else "", unavailable=unavail)
         return PeerResult(repo=self.repo_id, peer_url="", found=False, error=f"Unsupported peer tool: {tool}")
 
     def health(self) -> dict[str, Any]:
@@ -453,7 +463,14 @@ def build_server(
         res = await anyio.to_thread.run_sync(
             lambda: atlas.handle_peer_query(tool, args, visited=visited, hops=hops)
         )
-        return JSONResponse({"repo": res.repo, "found": res.found, "text": res.text})
+        return JSONResponse(
+            {
+                "repo": res.repo,
+                "found": res.found,
+                "text": res.text,
+                "unavailable": res.unavailable,
+            }
+        )
 
     @mcp.custom_route("/webhook", methods=["POST"])
     async def webhook(request: Request) -> JSONResponse:
