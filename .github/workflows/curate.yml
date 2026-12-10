@@ -1,0 +1,57 @@
+name: Atlas Curator
+
+on:
+  schedule:
+    # Weekly on Monday at 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Optional git SHA or YYYY-MM-DD date"
+        required: false
+        default: ""
+      dry_run:
+        description: "Preview diff without opening a PR"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  curate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Atlas
+        run: python -m pip install --upgrade pip && pip install .
+
+      - name: Configure git identity
+        run: |
+          git config user.name "atlas-curator[bot]"
+          git config user.email "atlas-curator[bot]@users.noreply.github.com"
+
+      - name: Run Atlas curator
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ATLAS_CURATOR_API_KEY: ${{ secrets.ATLAS_CURATOR_API_KEY }}
+          ATLAS_CURATOR_MODEL: ${{ vars.ATLAS_CURATOR_MODEL }}
+        run: |
+          ARGS=("curate" "." "--base" "${{ github.ref_name }}")
+          if [ -n "${{ inputs.since }}" ]; then
+            ARGS+=("--since" "${{ inputs.since }}")
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS+=("--dry-run")
+          fi
+          atlas "${ARGS[@]}"

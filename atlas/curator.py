@@ -1,0 +1,831 @@
+"""Knowledge factory curator: proposes note and skill updates from flags, PRs, and traces.
+
+Reads open flags (``.atlas/flags/``), merged PRs and closed issues (GitHub API
+via ``GITHUB_TOKEN`` or local ``git log`` when offline), and optional JSONL run
+traces. An LLM (or deterministic ``StubCurator``) drafts edits to
+``.atlas/notes/*.md`` and ``skills/*/SKILL.md`` and marks handled flags resolved.
+
+By default, changes are pushed to a new branch and opened as a PR (never pushing
+to the default branch). With ``--dry-run``, only a unified diff is emitted.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from .flags import FLAGS_DIR, FLAGS_FILE, Flag, load_flags
+from .notes import NOTES_DIR, Note, load_notes
+
+DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1"
+DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
+DEFAULT_CURATOR_MODEL = "anthropic/claude-sonnet-5.5"
+MAX_TRACE_LINES = 200
+PROTECTED_BRANCHES = frozenset({"main", "master"})
+
+
+@dataclass
+class ChangeItem:
+    source_id: str  # e.g. "pr:#12", "issue:#4", "commit:abc1234"
+    title: str
+    summary: str
+    url: str | None = None
+    files: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CurateInputs:
+    repo: Path
+    flags: list[Flag]
+    changes: list[ChangeItem]
+    traces: list[dict[str, Any]]
+    notes: list[Note]
+    skills: dict[str, str]  # relative path -> content
+    since: str | None = None
+
+
+@dataclass
+class ProposedEdit:
+    path: str
+    content: str
+    summary: str
+    citations: list[str]
+    conflict_warning: str | None = None
+
+
+@dataclass
+class DroppedItem:
+    source: str
+    reason: str
+
+
+@dataclass
+class CurateProposal:
+    edits: list[ProposedEdit] = field(default_factory=list)
+    resolved_flag_ids: list[str] = field(default_factory=list)
+    dropped: list[DroppedItem] = field(default_factory=list)
+
+
+@dataclass
+class CurateResult:
+    proposal: CurateProposal
+    diff: str
+    branch: str | None = None
+    pr_url: str | None = None
+    prove_summary: str | None = None
+
+
+class CuratorClient(Protocol):
+    def propose(self, inputs: CurateInputs) -> CurateProposal: ...
+
+
+def _git(*args: str, cwd: Path) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def parse_github_repo(remote_url: str) -> str | None:
+    """Extract ``owner/repo`` from a GitHub HTTPS or SSH remote URL."""
+    s = remote_url.strip()
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", s)
+    return m.group(1) if m else None
+
+
+def _github_get_json(url: str, token: str) -> Any:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "atlas-curator",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _github_post_json(url: str, token: str, payload: dict[str, Any]) -> Any:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "atlas-curator",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _since_iso_date(repo: Path, since: str | None) -> str | None:
+    """Convert a git SHA or ISO date string into an ISO-8601 timestamp for GitHub queries."""
+    if not since:
+        return None
+    if re.match(r"^\d{4}-\d{2}-\d{2}", since):
+        return since if "T" in since else f"{since}T00:00:00Z"
+    try:
+        return _git("show", "-s", "--format=%cI", since, cwd=repo)
+    except subprocess.CalledProcessError:
+        return None
+
+
+def _fetch_github_changes(
+    repo_slug: str,
+    token: str,
+    since_iso: str | None,
+    limit: int = 20,
+) -> list[ChangeItem]:
+    items: list[ChangeItem] = []
+    params = {"state": "closed", "sort": "updated", "direction": "desc", "per_page": str(limit)}
+    if since_iso:
+        params["since"] = since_iso
+    qs = urllib.parse.urlencode(params)
+    url = f"https://api.github.com/repos/{repo_slug}/issues?{qs}"
+    raw = _github_get_json(url, token)
+    if not isinstance(raw, list):
+        return items
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        num = row.get("number")
+        title = str(row.get("title") or "").strip()
+        body = str(row.get("body") or "").strip()[:400]
+        html_url = row.get("html_url")
+        is_pr = "pull_request" in row
+        if is_pr:
+            pr_meta = row.get("pull_request") or {}
+            if not pr_meta.get("merged_at"):
+                continue
+            items.append(ChangeItem(source_id=f"pr:#{num}", title=title, summary=body, url=html_url))
+        else:
+            items.append(ChangeItem(source_id=f"issue:#{num}", title=title, summary=body, url=html_url))
+    return items
+
+
+def _local_git_changes(repo: Path, since: str | None, limit: int = 20) -> list[ChangeItem]:
+    cmd = ["log", f"-n{limit}", "--format=%H%x1f%s%x1f%b%x1e"]
+    if since:
+        if re.match(r"^\d{4}-\d{2}-\d{2}", since):
+            cmd.append(f"--since={since}")
+        else:
+            cmd.append(f"{since}..HEAD")
+    try:
+        out = _git(*cmd, cwd=repo)
+    except subprocess.CalledProcessError:
+        return []
+    items: list[ChangeItem] = []
+    for entry in out.split("\x1e"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        parts = entry.split("\x1f")
+        sha = parts[0].strip()
+        subject = parts[1].strip() if len(parts) > 1 else ""
+        body = parts[2].strip()[:400] if len(parts) > 2 else ""
+        if not sha:
+            continue
+        items.append(ChangeItem(source_id=f"commit:{sha[:12]}", title=subject, summary=body))
+    return items
+
+
+def load_skills(repo: Path) -> dict[str, str]:
+    """Load existing ``skills/*/SKILL.md`` files safely within the repo."""
+    repo_root = repo.resolve()
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return {}
+    out: dict[str, str] = {}
+    for p in sorted(skills_dir.glob("*/SKILL.md")):
+        try:
+            resolved = p.resolve()
+            resolved.relative_to(skills_dir.resolve())
+            out[str(resolved.relative_to(repo_root))] = resolved.read_text("utf-8", "replace")
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return out
+
+
+def load_traces(traces_path: Path | None) -> list[dict[str, Any]]:
+    """Read optional JSONL agent run traces (capped to MAX_TRACE_LINES)."""
+    if traces_path is None or not traces_path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    try:
+        text = traces_path.read_text("utf-8", "replace")
+    except OSError:
+        return []
+    for raw in text.split("\n"):
+        s = raw.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            records.append(rec)
+            if len(records) >= MAX_TRACE_LINES:
+                break
+    return records
+
+
+def collect_inputs(
+    repo: Path,
+    *,
+    since: str | None = None,
+    traces_path: Path | None = None,
+    offline: bool = False,
+    trace_loader: Callable[[Path | None], list[dict[str, Any]]] | None = None,
+) -> CurateInputs:
+    """Gather open flags, recent PRs/issues (or git commits), traces, notes, and skills."""
+    repo = repo.resolve()
+    flags = load_flags(repo, only_open=True)
+    notes = load_notes(repo)
+    skills = load_skills(repo)
+    traces = (trace_loader or load_traces)(traces_path)
+
+    changes: list[ChangeItem] = []
+    token = None if offline else (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
+    if token:
+        try:
+            remote = _git("config", "--get", "remote.origin.url", cwd=repo)
+        except subprocess.CalledProcessError:
+            remote = ""
+        slug = parse_github_repo(remote)
+        if slug:
+            try:
+                changes = _fetch_github_changes(slug, token, _since_iso_date(repo, since))
+            except (urllib.error.URLError, OSError, json.JSONDecodeError):
+                changes = []
+    if not changes:
+        changes = _local_git_changes(repo, since)
+
+    return CurateInputs(
+        repo=repo,
+        flags=flags,
+        changes=changes,
+        traces=traces,
+        notes=notes,
+        skills=skills,
+        since=since,
+    )
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug[:60] or "curated-note"
+
+
+def validate_edit_path(repo: Path, rel_path: str) -> Path:
+    """Ensure proposed edits only target ``.atlas/notes/*.md`` or ``skills/*/SKILL.md``."""
+    norm = rel_path.replace("\\", "/").strip()
+    if not norm or norm.startswith("/") or ".." in Path(norm).parts:
+        raise ValueError(f"Disallowed curator edit path: {rel_path!r}")
+
+    is_note = bool(re.match(r"^\.atlas/notes/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.md$", norm))
+    is_skill = bool(re.match(r"^skills/[A-Za-z0-9._-]+/SKILL\.md$", norm))
+    if not (is_note or is_skill):
+        raise ValueError(
+            f"Curator may only edit .atlas/notes/*.md or skills/*/SKILL.md, got: {rel_path!r}"
+        )
+
+    repo_root = repo.resolve()
+    target = repo_root / norm
+    if target.is_symlink():
+        raise ValueError(f"Refusing to edit symlink: {rel_path!r}")
+    parent = target.parent
+    check = parent
+    while not check.exists() and check != repo_root and check.parent != check:
+        check = check.parent
+    try:
+        check.resolve().relative_to(repo_root)
+    except ValueError as exc:
+        raise ValueError(f"Curator edit path escapes repository: {rel_path!r}") from exc
+    return target
+
+
+def _detect_conflict(
+    edit: ProposedEdit,
+    existing_notes: list[Note],
+    flags: list[Flag],
+) -> str | None:
+    """Flag potential contradictions against existing notes if not already acknowledged."""
+    if edit.conflict_warning:
+        return edit.conflict_warning
+    if "conflict" in edit.content.lower():
+        return None
+    if not edit.path.startswith(f"{NOTES_DIR}/"):
+        return None
+
+    # Check if a wrong/stale flag cited by this edit targets an existing note
+    cited_ids = {c.split(":", 1)[1] for c in edit.citations if c.startswith("flag:")}
+    flag_by_id = {f.id: f for f in flags}
+    for fid in cited_ids:
+        flg = flag_by_id.get(fid)
+        if not flg or flg.kind not in ("wrong", "stale"):
+            continue
+        for note in existing_notes:
+            if note.path == edit.path:
+                continue
+            if (
+                flg.target == note.path
+                or flg.target.lower() in [t.lower() for t in note.tags]
+                or flg.target.lower() in note.title.lower()
+            ):
+                return (
+                    f"Flag {flg.id} ({flg.kind}) may contradict existing note "
+                    f"{note.path} ('{note.title}'); review both before merging."
+                )
+
+    # Check if a newly created note shares tags with an existing note at a different path
+    about_match = re.search(r"^about:\s*(.+)$", edit.content, re.MULTILINE | re.IGNORECASE)
+    if about_match:
+        new_tags = {t.strip().lower() for t in about_match.group(1).split(",") if t.strip()}
+        for note in existing_notes:
+            if note.path == edit.path:
+                continue
+            overlap = new_tags & {t.lower() for t in note.tags}
+            if overlap and any(f.kind in ("wrong", "stale") for f in flags if f.id in cited_ids):
+                return (
+                    f"Overlaps existing note {note.path} on {', '.join(sorted(overlap))}; "
+                    f"verify no contradiction."
+                )
+    return None
+
+
+def validate_proposal(inputs: CurateInputs, proposal: CurateProposal) -> CurateProposal:
+    """Enforce curator guardrails: path allowlist, mandatory citations, conflict warnings."""
+    open_ids = {f.id for f in inputs.flags}
+    clean_edits: list[ProposedEdit] = []
+    for edit in proposal.edits:
+        validate_edit_path(inputs.repo, edit.path)
+        citations = [c.strip() for c in edit.citations if isinstance(c, str) and c.strip()]
+        if not citations:
+            raise ValueError(f"Curator edit for {edit.path} is missing required source citations.")
+        edit.citations = citations
+        warning = _detect_conflict(edit, inputs.notes, inputs.flags)
+        if warning:
+            edit.conflict_warning = warning
+            if "Conflict:" not in edit.content:
+                edit.content = edit.content.rstrip() + f"\n\n> **Conflict:** {warning}\n"
+        clean_edits.append(edit)
+
+    resolved_ids = [fid for fid in proposal.resolved_flag_ids if fid in open_ids]
+    return CurateProposal(
+        edits=clean_edits,
+        resolved_flag_ids=resolved_ids,
+        dropped=list(proposal.dropped),
+    )
+
+
+class StubCurator:
+    """Deterministic offline curator for ``--dry-run --stub`` and CI tests."""
+
+    def propose(self, inputs: CurateInputs) -> CurateProposal:
+        proposal = CurateProposal()
+        existing_by_path = {n.path: n for n in inputs.notes}
+
+        for flg in inputs.flags:
+            cite = f"flag:{flg.id}"
+            target_lower = flg.target.lower()
+
+            # Route skill flags to existing SKILL.md if present
+            if target_lower.startswith("skills/") and flg.target in inputs.skills:
+                existing_skill = inputs.skills[flg.target].rstrip()
+                addition = (
+                    f"\n\n<!-- Curated from {cite} -->\n"
+                    f"- Note ({flg.kind}): {flg.detail} (source: `{cite}`)\n"
+                )
+                proposal.edits.append(
+                    ProposedEdit(
+                        path=flg.target,
+                        content=existing_skill + addition,
+                        summary=f"Update {flg.target} from {cite}",
+                        citations=[cite],
+                    )
+                )
+                proposal.resolved_flag_ids.append(flg.id)
+                continue
+
+            # Check if a wrong/stale flag targets an existing note
+            conflict_note: Note | None = None
+            if flg.kind in ("wrong", "stale"):
+                for note in inputs.notes:
+                    if (
+                        flg.target == note.path
+                        or target_lower in [t.lower() for t in note.tags]
+                        or target_lower in note.title.lower()
+                    ):
+                        conflict_note = note
+                        break
+
+            slug = _slugify(f"{flg.kind}-{flg.target}")
+            note_path = f"{NOTES_DIR}/{slug}.md"
+            title = f"{flg.target} ({flg.kind})"
+            lines = [
+                f"# {title}",
+                f"about: {flg.target}",
+                "",
+                flg.detail,
+                "",
+                f"Sources: {cite}",
+            ]
+            conflict_msg: str | None = None
+            if conflict_note is not None:
+                conflict_msg = (
+                    f"Flag {flg.id} ({flg.kind}) contradicts existing note "
+                    f"{conflict_note.path} ('{conflict_note.title}'); review both before merging."
+                )
+                lines.extend(["", f"> **Conflict:** {conflict_msg}"])
+
+            content = "\n".join(lines) + "\n"
+            if note_path in existing_by_path:
+                prev = (inputs.repo / note_path).read_text("utf-8", "replace").rstrip()
+                content = prev + f"\n\n- Update ({cite}): {flg.detail}\n"
+
+            proposal.edits.append(
+                ProposedEdit(
+                    path=note_path,
+                    content=content,
+                    summary=f"Document {flg.target} from {cite}",
+                    citations=[cite],
+                    conflict_warning=conflict_msg,
+                )
+            )
+            proposal.resolved_flag_ids.append(flg.id)
+
+        # If there were no open flags, summarize notable recent PRs/commits into one note
+        if not proposal.edits and inputs.changes:
+            top = inputs.changes[:5]
+            cites = [c.source_id for c in top]
+            bullets = [f"- {c.source_id}: {c.title}" for c in top]
+            content = "\n".join([
+                "# Recent repository changes",
+                "about: repo",
+                "",
+                *bullets,
+                "",
+                f"Sources: {', '.join(cites)}",
+            ]) + "\n"
+            proposal.edits.append(
+                ProposedEdit(
+                    path=f"{NOTES_DIR}/recent-changes.md",
+                    content=content,
+                    summary=f"Summarize {len(top)} recent change(s)",
+                    citations=cites,
+                )
+            )
+
+        # Record failed traces as dropped or cited context
+        for idx, tr in enumerate(inputs.traces):
+            if tr.get("passed") is False:
+                proposal.dropped.append(
+                    DroppedItem(
+                        source=f"trace:{tr.get('task_id', idx)}",
+                        reason="Recorded trace failure for maintainer review",
+                    )
+                )
+
+        return proposal
+
+
+def _resolve_llm_config(model: str | None = None) -> tuple[str, str, str]:
+    """Return ``(model, api_key, base_url)`` with safe OpenRouter/OpenAI routing."""
+    curator_key = os.environ.get("ATLAS_CURATOR_API_KEY")
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY")
+    openai_key = os.environ.get("OPENAI_API_KEY")
+    api_key = curator_key or openrouter_key or openai_key
+    if not api_key:
+        raise RuntimeError(
+            "No curator model API key found. Set ATLAS_CURATOR_API_KEY, "
+            "OPENROUTER_API_KEY, or OPENAI_API_KEY (or pass --stub)."
+        )
+
+    chosen_model = (
+        model
+        or os.environ.get("ATLAS_CURATOR_MODEL")
+        or os.environ.get("ATLAS_BENCH_FRONTIER_MODEL")
+        or DEFAULT_CURATOR_MODEL
+    )
+
+    explicit_url = os.environ.get("ATLAS_CURATOR_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+    if explicit_url:
+        base_url = explicit_url.rstrip("/")
+    elif curator_key:
+        base_url = DEFAULT_OPENROUTER_URL if "/" in chosen_model else DEFAULT_OPENAI_URL
+    elif openrouter_key:
+        base_url = DEFAULT_OPENROUTER_URL
+    else:
+        base_url = DEFAULT_OPENAI_URL
+
+    return chosen_model, api_key, base_url
+
+
+class OpenAICompatCurator:
+    """Calls an OpenAI-compatible chat endpoint (OpenRouter or OpenAI) to draft curator edits."""
+
+    def __init__(self, model: str | None = None):
+        self.model, self.api_key, self.base_url = _resolve_llm_config(model)
+
+    def _build_prompt(self, inputs: CurateInputs) -> tuple[str, str]:
+        system = (
+            "You are the Atlas Knowledge Factory curator. Given open flags, recent PRs/issues/commits, "
+            "optional run traces, and existing notes/skills, propose minimal, accurate updates to "
+            ".atlas/notes/*.md and skills/*/SKILL.md.\n"
+            "Rules:\n"
+            "1. Only edit paths matching '.atlas/notes/<slug>.md' or 'skills/<name>/SKILL.md'.\n"
+            "2. Every edit MUST cite at least one source ID (e.g. 'flag:<id>', 'pr:#<n>', 'issue:#<n>', 'commit:<sha>') "
+            "both in 'citations' and inside the note text.\n"
+            "3. Never silently contradict an existing note: if a flag or change conflicts with an existing note, "
+            "set 'conflict_warning' and include a '> **Conflict:** ...' callout.\n"
+            "4. Put one-off noise in 'dropped' instead of bloating notes.\n"
+            "5. Respond with ONLY valid JSON matching:\n"
+            '{"edits": [{"path": "...", "content": "...", "summary": "...", "citations": ["..."], '
+            '"conflict_warning": null}], "resolved_flag_ids": ["..."], '
+            '"dropped": [{"source": "...", "reason": "..."}]}'
+        )
+        payload = {
+            "open_flags": [
+                {"id": f.id, "kind": f.kind, "target": f.target, "detail": f.detail, "commit": f.commit}
+                for f in inputs.flags
+            ],
+            "recent_changes": [
+                {"source_id": c.source_id, "title": c.title, "summary": c.summary}
+                for c in inputs.changes[:20]
+            ],
+            "traces_sample": inputs.traces[:20],
+            "existing_notes": [
+                {"path": n.path, "title": n.title, "tags": n.tags, "body": n.body[:400]}
+                for n in inputs.notes
+            ],
+            "existing_skills": {k: v[:800] for k, v in inputs.skills.items()},
+        }
+        return system, json.dumps(payload, indent=2)
+
+    def propose(self, inputs: CurateInputs) -> CurateProposal:
+        system, user = self._build_prompt(inputs)
+        body = json.dumps({
+            "model": self.model,
+            "temperature": 0.1,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        raw_text = data["choices"][0]["message"]["content"].strip()
+        if raw_text.startswith("```"):
+            raw_text = re.sub(r"^```[a-zA-Z0-9_-]*\n", "", raw_text)
+            raw_text = re.sub(r"\n```$", "", raw_text).strip()
+        parsed = json.loads(raw_text)
+
+        proposal = CurateProposal()
+        for item in parsed.get("edits") or []:
+            if not isinstance(item, dict):
+                continue
+            proposal.edits.append(
+                ProposedEdit(
+                    path=str(item.get("path") or ""),
+                    content=str(item.get("content") or ""),
+                    summary=str(item.get("summary") or "Curated update"),
+                    citations=[str(c) for c in (item.get("citations") or [])],
+                    conflict_warning=(
+                        str(item["conflict_warning"]) if item.get("conflict_warning") else None
+                    ),
+                )
+            )
+        proposal.resolved_flag_ids = [str(fid) for fid in (parsed.get("resolved_flag_ids") or [])]
+        for d in parsed.get("dropped") or []:
+            if isinstance(d, dict):
+                proposal.dropped.append(
+                    DroppedItem(source=str(d.get("source") or ""), reason=str(d.get("reason") or ""))
+                )
+        return proposal
+
+
+def _build_flag_resolution_content(repo: Path, resolved_ids: list[str]) -> tuple[str, str, str] | None:
+    """Return ``(rel_path, before_text, after_text)`` for append-only flag resolution lines."""
+    if not resolved_ids:
+        return None
+    rel = f"{FLAGS_DIR}/{FLAGS_FILE}"
+    path = repo / rel
+    before = path.read_text("utf-8", "replace") if path.is_file() else ""
+    now = datetime.now(timezone.utc).isoformat()
+    prefix = "" if (not before or before.endswith("\n")) else "\n"
+    appended = "".join(
+        json.dumps({"id": fid, "status": "resolved", "resolved_at": now}, ensure_ascii=False) + "\n"
+        for fid in resolved_ids
+    )
+    return rel, before, before + prefix + appended
+
+
+def build_unified_diff(repo: Path, proposal: CurateProposal) -> str:
+    """Compute a unified diff for all proposed edits and flag resolutions without mutating disk."""
+    repo_root = repo.resolve()
+    chunks: list[str] = []
+
+    for edit in proposal.edits:
+        target = repo_root / edit.path
+        before = target.read_text("utf-8", "replace") if target.is_file() else ""
+        from_label = f"a/{edit.path}" if before else "/dev/null"
+        diff = difflib.unified_diff(
+            before.splitlines(keepends=True),
+            edit.content.splitlines(keepends=True),
+            fromfile=from_label,
+            tofile=f"b/{edit.path}",
+        )
+        text = "".join(diff)
+        if text:
+            chunks.append(text)
+
+    flag_update = _build_flag_resolution_content(repo_root, proposal.resolved_flag_ids)
+    if flag_update is not None:
+        rel, before, after = flag_update
+        diff = difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=f"a/{rel}" if before else "/dev/null",
+            tofile=f"b/{rel}",
+        )
+        text = "".join(diff)
+        if text:
+            chunks.append(text)
+
+    return "".join(chunks)
+
+
+def apply_proposal(repo: Path, proposal: CurateProposal) -> list[str]:
+    """Write validated edits and append-only flag resolutions to disk. Returns modified rel paths."""
+    repo_root = repo.resolve()
+    touched: list[str] = []
+
+    for edit in proposal.edits:
+        target = validate_edit_path(repo_root, edit.path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(edit.content, encoding="utf-8")
+        touched.append(edit.path)
+
+    flag_update = _build_flag_resolution_content(repo_root, proposal.resolved_flag_ids)
+    if flag_update is not None:
+        rel, _before, after = flag_update
+        flag_path = repo_root / rel
+        if flag_path.is_symlink():
+            raise ValueError("Refusing to write flag resolutions through a symlink.")
+        flag_path.parent.mkdir(parents=True, exist_ok=True)
+        flag_path.write_text(after, encoding="utf-8")
+        touched.append(rel)
+
+    return touched
+
+
+def format_pr_body(proposal: CurateProposal, prove_summary: str | None = None) -> str:
+    lines = ["## Atlas Curator Proposal", ""]
+    if proposal.edits:
+        lines.append("### Proposed knowledge updates")
+        for e in proposal.edits:
+            cites = ", ".join(f"`{c}`" for c in e.citations)
+            lines.append(f"- `{e.path}` — {e.summary} (sources: {cites})")
+            if e.conflict_warning:
+                lines.append(f"  - **Conflict warning:** {e.conflict_warning}")
+        lines.append("")
+    if proposal.resolved_flag_ids:
+        lines.append(
+            "### Resolved flags\n"
+            + ", ".join(f"`{fid}`" for fid in proposal.resolved_flag_ids)
+            + "\n"
+        )
+    if proposal.dropped:
+        lines.append("### Dropped / skipped")
+        for d in proposal.dropped:
+            lines.append(f"- `{d.source}`: {d.reason}")
+        lines.append("")
+    if prove_summary:
+        lines.extend(["### Replay proof", "", prove_summary, ""])
+    return "\n".join(lines).strip() + "\n"
+
+
+def _open_branch_and_pr(
+    repo: Path,
+    proposal: CurateProposal,
+    *,
+    base_branch: str = "main",
+    prove_summary: str | None = None,
+) -> tuple[str, str | None]:
+    branch = f"atlas/curate-{int(time.time())}"
+    if branch in PROTECTED_BRANCHES:
+        raise RuntimeError(f"Refusing to push to protected branch: {branch}")
+
+    _git("checkout", "-b", branch, cwd=repo)
+    touched = apply_proposal(repo, proposal)
+    if not touched:
+        return branch, None
+
+    _git("add", *touched, cwd=repo)
+    _git("commit", "-m", f"atlas curate: update {len(proposal.edits)} knowledge file(s)", cwd=repo)
+    _git("push", "-u", "origin", branch, cwd=repo)
+
+    title = f"Atlas curator: {len(proposal.edits)} knowledge update(s)"
+    body = format_pr_body(proposal, prove_summary=prove_summary)
+
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    try:
+        remote = _git("config", "--get", "remote.origin.url", cwd=repo)
+    except subprocess.CalledProcessError:
+        remote = ""
+    slug = parse_github_repo(remote)
+    if token and slug:
+        pr = _github_post_json(
+            f"https://api.github.com/repos/{slug}/pulls",
+            token,
+            {"title": title, "body": body, "head": branch, "base": base_branch},
+        )
+        return branch, pr.get("html_url")
+
+    # Fallback to gh CLI if authenticated
+    proc = subprocess.run(
+        ["gh", "pr", "create", "--base", base_branch, "--head", branch, "--title", title, "--body", body],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        return branch, proc.stdout.strip().splitlines()[-1]
+    return branch, None
+
+
+def run_curate(
+    repo: Path,
+    *,
+    since: str | None = None,
+    traces_path: Path | None = None,
+    dry_run: bool = False,
+    use_stub: bool = False,
+    model: str | None = None,
+    base_branch: str = "main",
+    offline: bool = False,
+    client: CuratorClient | None = None,
+    trace_loader: Callable[[Path | None], list[dict[str, Any]]] | None = None,
+    prove_fn: Callable[[Path, CurateProposal], str | None] | None = None,
+) -> CurateResult:
+    """Run the curator pipeline and either return a dry-run diff or open a PR."""
+    inputs = collect_inputs(
+        repo,
+        since=since,
+        traces_path=traces_path,
+        offline=offline or use_stub,
+        trace_loader=trace_loader,
+    )
+    curator: CuratorClient = client or (StubCurator() if use_stub else OpenAICompatCurator(model=model))
+    raw_proposal = curator.propose(inputs)
+    proposal = validate_proposal(inputs, raw_proposal)
+    diff = build_unified_diff(inputs.repo, proposal)
+    prove_summary = prove_fn(inputs.repo, proposal) if (prove_fn and proposal.edits) else None
+
+    if dry_run or not proposal.edits:
+        return CurateResult(proposal=proposal, diff=diff, prove_summary=prove_summary)
+
+    branch, pr_url = _open_branch_and_pr(
+        inputs.repo,
+        proposal,
+        base_branch=base_branch,
+        prove_summary=prove_summary,
+    )
+    return CurateResult(
+        proposal=proposal,
+        diff=diff,
+        branch=branch,
+        pr_url=pr_url,
+        prove_summary=prove_summary,
+    )

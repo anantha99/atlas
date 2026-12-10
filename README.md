@@ -41,6 +41,8 @@ pip install -e .
 atlas index  path/to/repo      # builds .atlas/index.db (incremental after the first run)
 atlas serve  path/to/repo      # MCP over stdio
 atlas serve  --http :8080 --track https://github.com/org/repo.git --branch main
+atlas flags  list --open       # inspect open knowledge-gap flags
+atlas curate path/to/repo --dry-run  # preview curator diff from flags/PRs/traces
 ```
 
 When serving over HTTP:
@@ -155,10 +157,10 @@ Atlas ships with short skills that assume the map exists and do nothing else
 3. **Server** — one Atlas per repo, tracking the remote, reindexing on push;
    every agent on the team connects to the same endpoint. *(done)*
 4. **Knowledge factory** — working agents flag missing or wrong knowledge instead
-   of rewriting it (`atlas_flag`, `atlas flags list` — *done*). A scheduled
-   curator reviews flags, merged PRs, issues, and agent run traces, then
-   proposes updates to notes and skills for maintainers to approve before
-   merging.
+   of rewriting it (`atlas_flag`, `atlas flags list`). A scheduled curator
+   (`atlas curate`, `.github/workflows/curate.yml`) reviews flags, merged PRs,
+   issues, and agent run traces, then proposes updates to notes and skills in a
+   PR for maintainers to approve before merging. *(done)*
 5. **Peers** — each Atlas publishes a manifest (repo, exposed modules, endpoint);
    an Atlas forwards queries for symbols it doesn't own to its peers, so a
    multi-repo system reads as one map.
