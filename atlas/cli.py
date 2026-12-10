@@ -11,6 +11,7 @@ from . import __version__
 from .curator import format_pr_body, run_curate
 from .flags import load_flags
 from .indexer import index_repo
+from .notes import detect_stale_notes, load_notes
 from .server import DB_REL, build_server, main as serve_main
 from .store import Store, open_store
 
@@ -36,6 +37,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         branch=args.branch,
         interval=args.interval,
         workdir=args.workdir,
+        overlay=args.overlay,
     )
 
 
@@ -77,7 +79,7 @@ def cmd_query(args: argparse.Namespace) -> None:
             print(text)
         return
 
-    server = build_server(Path(args.repo))
+    server = build_server(Path(args.repo), overlay=args.overlay)
     result = asyncio.run(server.call_tool(args.tool, kwargs))
     for item in getattr(result, "content", result):
         print(getattr(item, "text", item))
@@ -114,6 +116,40 @@ def cmd_flags_list(args: argparse.Namespace) -> None:
         )
 
 
+def cmd_notes_list(args: argparse.Namespace) -> None:
+    repo = Path(args.repo).resolve()
+    notes = load_notes(repo, overlay=args.overlay, include_superseded=args.all)
+    if not notes:
+        print("No notes.")
+        return
+    stale_paths = {st.note.path for st in detect_stale_notes(repo, notes)}
+    for n in notes:
+        status = "stale" if n.path in stale_paths else n.status
+        commit = f", commit={_sanitize_terminal(n.verified_commit[:12])}" if n.verified_commit else ""
+        layer = f", layer={n.layer}" if args.overlay else ""
+        print(
+            f"[{_sanitize_terminal(status)}] {_sanitize_terminal(n.kind):<12} "
+            f"{_sanitize_terminal(n.title)} ({_sanitize_terminal(n.path)}{commit}{layer})"
+        )
+
+
+def cmd_notes_check(args: argparse.Namespace) -> None:
+    repo = Path(args.repo).resolve()
+    notes = load_notes(repo, overlay=args.overlay)
+    stale = detect_stale_notes(repo, notes)
+    if not stale:
+        print(f"All {len(notes)} note(s) up to date.")
+        return
+    for st in stale:
+        files = f" [{', '.join(_sanitize_terminal(f) for f in st.changed_files)}]" if st.changed_files else ""
+        print(
+            f"[stale] {_sanitize_terminal(st.note.path)} — "
+            f"{_sanitize_terminal(st.reason)}{files}"
+        )
+    if args.strict:
+        raise SystemExit(1)
+
+
 def cmd_curate(args: argparse.Namespace) -> None:
     import os
 
@@ -134,6 +170,7 @@ def cmd_curate(args: argparse.Namespace) -> None:
         model=args.model,
         base_branch=args.base,
         offline=args.offline,
+        overlay=args.overlay,
     )
     if args.output and res.diff:
         Path(args.output).write_text(res.diff, encoding="utf-8")
@@ -185,13 +222,28 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--branch", default="main", help="branch to track with --track (default: main)")
     b.add_argument("--interval", type=float, default=60.0, help="poll interval in seconds with --track (0 to disable)")
     b.add_argument("--workdir", default=None, help="local checkout directory for --track")
+    b.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
     b.set_defaults(fn=cmd_serve)
 
     c = sub.add_parser("query", help="call a tool directly: atlas query . atlas_search query='session cookie'")
     c.add_argument("repo")
     c.add_argument("tool")
     c.add_argument("args", nargs="*")
+    c.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
     c.set_defaults(fn=cmd_query)
+
+    n = sub.add_parser("notes", help="inspect curated notes and check for staleness")
+    n_sub = n.add_subparsers(dest="notes_cmd", required=True)
+    nl = n_sub.add_parser("list", help="list notes")
+    nl.add_argument("repo", nargs="?", default=".")
+    nl.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    nl.add_argument("--all", action="store_true", help="include superseded notes")
+    nl.set_defaults(fn=cmd_notes_list)
+    nc = n_sub.add_parser("check", help="check notes for staleness against verified_commit")
+    nc.add_argument("repo", nargs="?", default=".")
+    nc.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    nc.add_argument("--strict", action="store_true", help="exit non-zero if any stale notes are found")
+    nc.set_defaults(fn=cmd_notes_check)
 
     d = sub.add_parser("flags", help="inspect knowledge-gap flags recorded by agents")
     d_sub = d.add_subparsers(dest="flags_cmd", required=True)
@@ -210,6 +262,7 @@ def main(argv: list[str] | None = None) -> None:
     e.add_argument("--base", default="main", help="base branch for the curator PR (default: main)")
     e.add_argument("--output", default=None, help="optional path to write the unified diff patch")
     e.add_argument("--offline", action="store_true", help="skip GitHub API and use local git log")
+    e.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
     e.set_defaults(fn=cmd_curate)
 
     sub.add_parser("bench", help="run the 4-arm issue replay benchmark")
