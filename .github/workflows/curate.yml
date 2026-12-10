@@ -46,12 +46,15 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           ATLAS_CURATOR_API_KEY: ${{ secrets.ATLAS_CURATOR_API_KEY }}
           ATLAS_CURATOR_MODEL: ${{ vars.ATLAS_CURATOR_MODEL }}
+          BASE_BRANCH: ${{ github.ref_name }}
+          INPUT_SINCE: ${{ inputs.since }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          ARGS=("curate" "." "--base" "${{ github.ref_name }}")
-          if [ -n "${{ inputs.since }}" ]; then
-            ARGS+=("--since" "${{ inputs.since }}")
+          ARGS=("curate" "." "--base" "$BASE_BRANCH")
+          if [ -n "$INPUT_SINCE" ]; then
+            ARGS+=("--since" "$INPUT_SINCE")
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
             ARGS+=("--dry-run")
           fi
           atlas "${ARGS[@]}"
