@@ -261,14 +261,19 @@ def test_webhook_form_urlencoded_and_size_limit(tmp_path: Path):
     port = _free_port()
     with _RunningServer(app, port):
         # Oversized body should be rejected with 413 before signature check
-        oversized = b"x" * (MAX_WEBHOOK_BYTES + 1)
-        code, _resp = _http_json(
-            f"http://127.0.0.1:{port}/webhook",
-            method="POST",
-            body=oversized,
-            headers={"Content-Type": "application/json"},
-        )
-        assert code == 413
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("POST", "/webhook")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(MAX_WEBHOOK_BYTES + 1))
+            conn.endheaders()
+            resp_413 = conn.getresponse()
+            assert resp_413.status == 413
+            resp_413.read()
+        finally:
+            conn.close()
 
         # GitHub default form-urlencoded push delivery should trigger reindex
         (dev / "form_pushed.py").write_text("def from_form_webhook():\n    return 42\n", encoding="utf-8")

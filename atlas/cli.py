@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from . import __version__
+from .curator import format_pr_body, run_curate
 from .flags import load_flags
 from .indexer import index_repo
 from .server import DB_REL, build_server, main as serve_main
@@ -113,6 +114,45 @@ def cmd_flags_list(args: argparse.Namespace) -> None:
         )
 
 
+def cmd_curate(args: argparse.Namespace) -> None:
+    import os
+
+    repo = Path(args.repo).resolve()
+    traces = Path(args.traces).resolve() if args.traces else None
+    has_key = bool(
+        os.environ.get("ATLAS_CURATOR_API_KEY")
+        or os.environ.get("OPENROUTER_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+    )
+    use_stub = bool(args.stub or (args.dry_run and not has_key))
+    res = run_curate(
+        repo,
+        since=args.since,
+        traces_path=traces,
+        dry_run=args.dry_run,
+        use_stub=use_stub,
+        model=args.model,
+        base_branch=args.base,
+        offline=args.offline,
+    )
+    if args.output and res.diff:
+        Path(args.output).write_text(res.diff, encoding="utf-8")
+    if args.dry_run:
+        if not res.diff:
+            print("No curator updates proposed.")
+            return
+        print(format_pr_body(res.proposal, prove_summary=res.prove_summary))
+        print(res.diff, end="" if res.diff.endswith("\n") else "\n")
+        return
+    if not res.proposal.edits:
+        print("No curator updates proposed.")
+        return
+    if res.pr_url:
+        print(f"Opened curator PR: {res.pr_url} (branch: {res.branch})")
+    else:
+        print(f"Pushed curator branch: {res.branch} ({len(res.proposal.edits)} update(s))")
+
+
 def _run_bench(bench_args: list[str]) -> None:
     try:
         from harness.runner import bench_main
@@ -159,6 +199,18 @@ def main(argv: list[str] | None = None) -> None:
     dl.add_argument("repo", nargs="?", default=".")
     dl.add_argument("--open", action="store_true", help="show only open flags")
     dl.set_defaults(fn=cmd_flags_list)
+
+    e = sub.add_parser("curate", help="draft note/skill updates from flags, PRs, and traces")
+    e.add_argument("repo", nargs="?", default=".")
+    e.add_argument("--since", default=None, help="git SHA or ISO date (YYYY-MM-DD) to scope changes")
+    e.add_argument("--traces", default=None, help="optional path to agent run traces JSONL")
+    e.add_argument("--dry-run", action="store_true", help="print proposed diff without mutating git")
+    e.add_argument("--stub", action="store_true", help="use deterministic offline stub curator")
+    e.add_argument("--model", default=None, help="override curator LLM model name")
+    e.add_argument("--base", default="main", help="base branch for the curator PR (default: main)")
+    e.add_argument("--output", default=None, help="optional path to write the unified diff patch")
+    e.add_argument("--offline", action="store_true", help="skip GitHub API and use local git log")
+    e.set_defaults(fn=cmd_curate)
 
     sub.add_parser("bench", help="run the 4-arm issue replay benchmark")
 
