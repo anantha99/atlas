@@ -225,3 +225,97 @@ def test_json_schemas_are_valid_json():
         data = json.loads((schemas_dir / name).read_text("utf-8"))
         assert "$schema" in data
         assert "title" in data
+
+
+def test_staleness_handles_root_dirs_dotfiles_renames_and_unicode(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (repo / "src" / "café.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add workflow and unicode file")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    write_note(repo, "Root Dir", "Covers src.", ["src"], verified_commit=base_sha)
+    write_note(repo, "Dot Dir", "Covers workflows.", [".github/workflows"], verified_commit=base_sha)
+    write_note(repo, "Rename Target", "Covers app.py.", ["src/app.py"], verified_commit=base_sha)
+    write_note(repo, "Unicode Target", "Covers café.", ["src/café.py"], verified_commit=base_sha)
+
+    assert detect_stale_notes(repo, load_notes(repo)) == []
+
+    # Rename src/app.py -> src/app_v2.py, edit .github/workflows/ci.yml and src/café.py
+    _git(repo, "mv", "src/app.py", "src/app_v2.py")
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI v2\n", encoding="utf-8")
+    (repo / "src" / "café.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "rename and update")
+
+    stale = detect_stale_notes(repo, load_notes(repo))
+    stale_titles = {st.note.title for st in stale}
+    assert stale_titles == {"Root Dir", "Dot Dir", "Rename Target", "Unicode Target"}
+
+
+def test_repeat_flag_preserves_superseded_note(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    notes_dir = repo / ".atlas" / "notes"
+    notes_dir.mkdir(parents=True)
+    superseded_path = notes_dir / "missing-src-app-py.md"
+    superseded_path.write_text(
+        "---\nschema_version: 1\nkind: architecture\nabout: [src/app.py]\nstatus: superseded\n---\n\n"
+        "# Superseded\n\nOld body.\n",
+        encoding="utf-8",
+    )
+
+    write_flag(repo, "missing", "src/app.py", "New detail for app.py")
+    res = run_curate(repo, dry_run=True, use_stub=True)
+    assert len(res.proposal.edits) == 1
+    assert res.proposal.edits[0].path != ".atlas/notes/missing-src-app-py.md"
+    assert "supersedes: .atlas/notes/missing-src-app-py.md" in res.proposal.edits[0].content
+
+
+def test_overlay_shadowing_and_enclosing_repo_guards(tmp_path: Path):
+    from atlas.curator import CurateProposal, ProposedEdit, _open_branch_and_pr, collect_inputs, validate_proposal
+
+    repo = _init_repo(tmp_path)
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+
+    # In-repo note exists at .atlas/notes/shared.md
+    write_note(repo, "Shared", "In-repo version.", ["src/app.py"])
+    assert (repo / ".atlas" / "notes" / "shared.md").is_file()
+
+    # write_note to overlay picks non-shadowed filename (shared-2.md)
+    overlay_rel = write_note(repo, "Shared", "Overlay version.", ["src/app.py"], target_root=overlay)
+    assert overlay_rel == ".atlas/notes/shared-2.md"
+
+    # validate_proposal refuses overlay edit shadowed by an in-repo file
+    inputs = collect_inputs(repo, offline=True, overlay=overlay)
+    bad = CurateProposal(
+        edits=[
+            ProposedEdit(
+                path=".atlas/notes/shared.md",
+                content="shadowed",
+                summary="edit",
+                citations=["commit:abc1234"],
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="shadowed by an in-repo file"):
+        validate_proposal(inputs, bad)
+
+    # _open_branch_and_pr refuses a plain overlay subdirectory inside the source repo
+    nested_overlay = repo / "nested-overlay"
+    nested_overlay.mkdir()
+    good = CurateProposal(
+        edits=[
+            ProposedEdit(
+                path=".atlas/notes/new-note.md",
+                content="ok",
+                summary="add",
+                citations=["commit:abc1234"],
+            )
+        ]
+    )
+    with pytest.raises(RuntimeError, match="resolves to the source repository"):
+        _open_branch_and_pr(repo, good, write_root=nested_overlay)
+
