@@ -15,6 +15,7 @@ and external state directory) behind one Starlette ASGI app:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,11 +27,19 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 
+from .config import resolve_state_dir
 from .federation import DEFAULT_PEER_TIMEOUT, PeerResult
 from .server import Atlas, build_http_app
 from .tracker import RepoTracker
 
 _VALID_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+
+
+def _slug_state_dir(root: Path, slug: str) -> Path:
+    """Derive a collision-free per-slug subdirectory under ``root``."""
+    digest = hashlib.sha256(slug.encode("utf-8")).hexdigest()[:12]
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", slug).strip("-")[:40] or "repo"
+    return root.resolve() / f"{safe}-{digest}"
 
 
 @dataclass
@@ -99,7 +108,7 @@ def load_hub_config(config_path: Path) -> list[HubRepoSpec]:
         overlay_path = _resolve_maybe_relative(item.get("overlay"), base_dir)
         state_path = _resolve_maybe_relative(item.get("state_dir"), base_dir)
         if state_path is None and default_state is not None:
-            state_path = default_state / slug.replace("/", "__")
+            state_path = _slug_state_dir(default_state, slug)
 
         branch = str(item.get("branch") or "main").strip() or "main"
         secret = str(item["webhook_secret"]) if isinstance(item.get("webhook_secret"), str) else None
@@ -150,6 +159,7 @@ def build_hub_app(
         res.peer_url = peer_url
         return res
 
+    effective_state_root = state_root.resolve() if state_root is not None else resolve_state_dir(None)
     routes: list[Any] = []
     for spec in specs:
         slug = _validate_slug(spec.slug)
@@ -163,8 +173,8 @@ def build_hub_app(
             raise ValueError(f"Hub repo {slug!r} missing path and track.")
 
         state_dir = spec.state_dir
-        if state_dir is None and state_root is not None:
-            state_dir = state_root.resolve() / slug.replace("/", "__")
+        if state_dir is None and effective_state_root is not None:
+            state_dir = _slug_state_dir(effective_state_root, slug)
 
         prefix = f"/repos/{slug}"
         sub_app, atlas = build_http_app(

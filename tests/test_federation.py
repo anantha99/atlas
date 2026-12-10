@@ -292,3 +292,32 @@ def test_tracked_repo_peers_are_ignored_and_metadata_ip_rejected(tmp_path: Path)
     res = query_single_peer("http://169.254.169.254", "atlas_symbol", {"name": "x"}, visited=[], hops=1)
     assert not res.found
     assert res.error and "disallowed address" in res.error
+
+
+def test_hub_isolates_state_for_env_state_dir_and_similar_slugs(tmp_path: Path, monkeypatch) -> None:
+    """ATLAS_STATE_DIR and similar slugs (team/api vs team__api) never share an index."""
+    from atlas.hub import HubRepoSpec
+
+    repo1 = _make_repo(tmp_path / "r1", {"a.py": "def only_in_slash():\n    return 1\n"})
+    repo2 = _make_repo(tmp_path / "r2", {"b.py": "def only_in_dunder():\n    return 2\n"})
+    shared_env_state = tmp_path / "env_state"
+    monkeypatch.setenv("ATLAS_STATE_DIR", str(shared_env_state))
+
+    _, mounted = build_hub_app(
+        [
+            HubRepoSpec(slug="team/api", path=repo1),
+            HubRepoSpec(slug="team__api", path=repo2),
+        ]
+    )
+    a1 = mounted["team/api"].atlas
+    a2 = mounted["team__api"].atlas
+    assert a1.state_dir != a2.state_dir
+    assert a1.state_dir.parent == shared_env_state.resolve()
+    assert a2.state_dir.parent == shared_env_state.resolve()
+
+    found1, _ = a1.query_symbol("only_in_slash")
+    found1_other, _ = a1.query_symbol("only_in_dunder")
+    found2, _ = a2.query_symbol("only_in_dunder")
+    found2_other, _ = a2.query_symbol("only_in_slash")
+    assert found1 and not found1_other
+    assert found2 and not found2_other
