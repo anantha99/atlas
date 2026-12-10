@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import socket
 import urllib.error
 import urllib.parse
@@ -51,6 +52,26 @@ def normalize_peer_base(url: str) -> str:
     return clean
 
 
+_URL_CRED_RE = re.compile(r"(https?://)[^/\s@]+@")
+
+
+def sanitize_peer_url(url: str) -> str:
+    """Strip any embedded userinfo (``user:pass@``) from an HTTP(S) peer URL."""
+    clean = url.strip()
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme in ("http", "https") and (parsed.username is not None or parsed.password is not None):
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+        return urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+    return clean
+
+
+def _sanitize_peer_notice(text: str) -> str:
+    return _URL_CRED_RE.sub(r"\1", text.strip())
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse HTTP redirects so a peer cannot bounce Atlas to internal endpoints."""
 
@@ -63,15 +84,16 @@ _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 def _check_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, url: str) -> None:
     if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-        raise ValueError(f"Peer URL resolves to disallowed address {ip}: {url!r}")
+        raise ValueError(f"Peer URL resolves to disallowed address {ip}: {sanitize_peer_url(url)!r}")
 
 
 def _validate_http_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
+    safe_url = sanitize_peer_url(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
-        raise ValueError(f"Peer URL must use http(s): {url!r}")
+        raise ValueError(f"Peer URL must use http(s): {safe_url!r}")
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError(f"Peer URL must not embed credentials: {url!r}")
+        raise ValueError(f"Peer URL must not embed credentials: {safe_url!r}")
     host = parsed.hostname
     try:
         _check_ip_allowed(ipaddress.ip_address(host), url)
@@ -118,13 +140,15 @@ def query_single_peer(
 ) -> PeerResult:
     """Forward a single tool query to a peer's ``POST /peer/query`` endpoint."""
     if tool not in ALLOWED_PEER_TOOLS:
-        return PeerResult(repo=peer_url, peer_url=peer_url, found=False, error=f"Unsupported peer tool: {tool}")
+        safe = sanitize_peer_url(peer_url)
+        return PeerResult(repo=safe, peer_url=safe, found=False, error=f"Unsupported peer tool: {tool}")
 
     base = normalize_peer_base(peer_url)
+    safe_base = sanitize_peer_url(base)
     try:
         _validate_http_url(base)
     except ValueError as exc:
-        return PeerResult(repo=base, peer_url=base, found=False, error=str(exc))
+        return PeerResult(repo=safe_base, peer_url=safe_base, found=False, error=str(exc))
 
     payload = json.dumps(
         {"tool": tool, "args": args, "visited": visited, "hops": hops}
@@ -154,7 +178,7 @@ def query_single_peer(
     text = str(data.get("text") or "").strip()
     raw_unavail = data.get("unavailable")
     unavailable = (
-        [str(u).strip() for u in raw_unavail if isinstance(u, str) and u.strip()]
+        [_sanitize_peer_notice(u) for u in raw_unavail if isinstance(u, str) and u.strip()]
         if isinstance(raw_unavail, list)
         else []
     )
@@ -213,7 +237,7 @@ def query_peers(
             timeout=timeout,
         )
         if res.error:
-            outcome.unavailable.append(f"{res.peer_url}: {res.error}")
+            outcome.unavailable.append(f"{sanitize_peer_url(res.peer_url)}: {res.error}")
         elif res.found and res.text:
             outcome.hits.append(res)
         for u in res.unavailable:

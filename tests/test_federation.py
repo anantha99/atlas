@@ -451,3 +451,27 @@ def test_downstream_peer_unavailable_propagates_to_caller(tmp_path: Path) -> Non
     finally:
         srv_a.stop()
         srv_b.stop()
+
+
+def test_peer_credentials_scrubbed_from_manifest_and_warnings(tmp_path: Path) -> None:
+    """Credential-bearing peer URLs are sanitized in manifests and peer unavailable notices."""
+    from atlas.server import Atlas
+
+    repo = _make_repo(
+        tmp_path / "cred_repo",
+        {
+            "a.py": "def local():\n    return 1\n",
+            ".atlas/config.yaml": "spec_version: 1\nrepo: org/cred\npeers:\n  - http://alice:supersecret@127.0.0.1:9999\n",
+        },
+    )
+    atlas = Atlas(repo, state_dir=tmp_path / "state")
+    atlas.refresh()
+    manifest = atlas.manifest()
+    assert manifest["peers"] == ["http://127.0.0.1:9999"]
+    assert "supersecret" not in json.dumps(manifest)
+
+    found, text = atlas.query_symbol("MissingSymbol")
+    assert not found
+    assert "supersecret" not in text
+    assert "alice" not in text
+    assert "http://127.0.0.1:9999" in text

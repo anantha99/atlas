@@ -28,6 +28,7 @@ from .federation import (
     PeerResult,
     format_peer_results,
     query_peers,
+    sanitize_peer_url,
 )
 from .flags import load_flags, write_flag
 from .indexer import index_repo
@@ -160,7 +161,7 @@ class Atlas:
             "note_count": len(notes),
             "stale_count": len(stale),
             "overlay": self.overlay is not None,
-            "peers": cfg.peers,
+            "peers": [sanitize_peer_url(p) for p in cfg.peers],
             "endpoint": endpoint,
             "peer_query_endpoint": peer_endpoint,
         }
