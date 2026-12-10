@@ -93,11 +93,54 @@ def write_flag(
     return str(path.relative_to(repo_root)), flag
 
 
+def resolve_flags(repo: Path, flag_ids: list[str]) -> str | None:
+    """Append resolution records for ``flag_ids`` safely under ``_WRITE_LOCK``."""
+    if not flag_ids:
+        return None
+    repo_root = repo.resolve()
+    cur = repo_root
+    for part in Path(FLAGS_DIR).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError("Refusing to write flag resolutions through a symlink.")
+    d = repo_root / FLAGS_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    resolved_dir = d.resolve()
+    try:
+        resolved_dir.relative_to(repo_root)
+    except ValueError as exc:
+        raise ValueError("Flags directory resolves outside the repository.") from exc
+
+    path = resolved_dir / FLAGS_FILE
+    if path.is_symlink():
+        raise ValueError("Refusing to write flag resolutions through a symlink.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    payload = "".join(
+        json.dumps({"id": fid, "status": "resolved", "resolved_at": now}, ensure_ascii=False) + "\n"
+        for fid in flag_ids
+    ).encode("utf-8")
+
+    with _WRITE_LOCK:
+        needs_newline = False
+        if path.exists() and path.stat().st_size > 0:
+            with path.open("rb") as rf:
+                rf.seek(-1, 2)
+                needs_newline = rf.read(1) != b"\n"
+        with path.open("ab") as fh:
+            if needs_newline:
+                fh.write(b"\n")
+            fh.write(payload)
+    return str(path.relative_to(repo_root))
+
+
 def load_flags(repo: Path, *, only_open: bool = False) -> list[Flag]:
     """Load flags from all ``*.jsonl`` files under ``.atlas/flags/``."""
     try:
+        repo_root = repo.resolve()
         d = (repo / FLAGS_DIR).resolve()
-    except (OSError, RuntimeError):
+        d.relative_to(repo_root)
+    except (OSError, ValueError, RuntimeError):
         return []
     if not d.is_dir():
         return []

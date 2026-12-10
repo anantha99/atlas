@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from .flags import FLAGS_DIR, FLAGS_FILE, Flag, load_flags
+from .flags import FLAGS_DIR, FLAGS_FILE, Flag, load_flags, resolve_flags
 from .notes import NOTES_DIR, Note, load_notes
 
 DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1"
@@ -698,14 +698,8 @@ def apply_proposal(repo: Path, proposal: CurateProposal) -> list[str]:
         target.write_text(edit.content, encoding="utf-8")
         touched.append(edit.path)
 
-    flag_update = _build_flag_resolution_content(repo_root, proposal.resolved_flag_ids)
-    if flag_update is not None:
-        rel, _before, after = flag_update
-        flag_path = repo_root / rel
-        if flag_path.is_symlink():
-            raise ValueError("Refusing to write flag resolutions through a symlink.")
-        flag_path.parent.mkdir(parents=True, exist_ok=True)
-        flag_path.write_text(after, encoding="utf-8")
+    rel = resolve_flags(repo_root, proposal.resolved_flag_ids)
+    if rel is not None:
         touched.append(rel)
 
     return touched
