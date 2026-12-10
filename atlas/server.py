@@ -1,6 +1,6 @@
 """MCP server exposing the map (stdio and streamable HTTP with /healthz & /webhook).
 
-Five read tools and one write tool. Output is compact plain text, because
+Five read tools and two write tools. Output is compact plain text, because
 the target consumers are cheap models that read prose better than JSON.
 """
 
@@ -17,10 +17,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import anyio
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from .flags import load_flags, write_flag
 from .indexer import index_repo
 from .notes import load_notes, notes_about, write_note
 from .store import Store, open_store
@@ -82,6 +83,10 @@ class Atlas:
     def notes(self):
         return load_notes(self.repo)
 
+    @property
+    def open_flags(self):
+        return load_flags(self.repo, only_open=True)
+
     def health(self) -> dict[str, Any]:
         with self.lock:
             stats = self.store.stats()
@@ -98,6 +103,20 @@ class Atlas:
         if self.tracker is not None:
             data["branch"] = self.tracker.branch
         return data
+
+
+def _client_name(ctx: Context | None) -> str | None:
+    if ctx is not None:
+        try:
+            client_params = getattr(ctx.session, "client_params", None)
+            client_info = getattr(client_params, "clientInfo", None)
+            name = getattr(client_info, "name", None)
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        except Exception:
+            pass
+    env_agent = os.environ.get("ATLAS_AGENT")
+    return env_agent.strip() if env_agent and env_agent.strip() else None
 
 
 def _fmt_notes(notes) -> str:
@@ -211,6 +230,7 @@ def build_server(
             f"Commit: {sha}",
             f"{s['files']} files, {s['loc']:,} lines, {s['symbols']:,} symbols, {s['edges']:,} edges",
             "Languages: " + ", ".join(f"{k} ({v})" for k, v in s["languages"].items()),
+            f"Open flags: {len(atlas.open_flags)}",
             "",
             "Modules (by size):",
         ]
@@ -307,6 +327,21 @@ def build_server(
         sees it. `about` lists the files, modules or symbols it concerns."""
         rel = write_note(atlas.repo, title, body, about)
         return f"Saved {rel}. Commit it so others get it."
+
+    @mcp.tool()
+    def atlas_flag(kind: str, target: str, detail: str, ctx: Context | None = None) -> str:
+        """Flag missing, wrong, or stale knowledge in the map, notes, or skills
+        for a curator to fix. `kind` must be 'missing', 'wrong', or 'stale';
+        `target` is a symbol, path, note, or skill; `detail` describes the gap."""
+        rel, flag = write_flag(
+            atlas.repo,
+            kind,
+            target,
+            detail,
+            commit=atlas.indexed_sha,
+            agent=_client_name(ctx),
+        )
+        return f"Flagged [{flag.kind}] {flag.target} (id={flag.id}) in {rel}."
 
     return mcp
 

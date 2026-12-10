@@ -6,7 +6,7 @@
 
 Atlas indexes a repository with tree-sitter into a small SQLite map — files,
 symbols, call/import/extends edges, and human notes — and exposes it to coding
-agents (Claude Code, Copilot, Cursor, anything that speaks MCP) through six
+agents (Claude Code, Copilot, Cursor, anything that speaks MCP) through seven
 tools. The agent asks Atlas *where* things are, then reads the files itself.
 
 Atlas is a map, not the territory. It does not run workflows, analyse logs, or
@@ -110,6 +110,7 @@ from one local run and will vary with the checkout and machine.
 | `atlas_dependents` | Who calls / imports / extends *X*? Check before changing it. |
 | `atlas_module` | What is in this directory? Files, main symbols, imports. |
 | `atlas_note` | Record something the code doesn't say. Saved to `.atlas/notes/` in the repo. |
+| `atlas_flag` | Flag `missing`, `wrong`, or `stale` knowledge in `.atlas/flags/` for a curator. |
 
 Output is compact plain text, chosen for small models.
 
@@ -136,7 +137,7 @@ flowchart LR
   `.atlas/notes/` — versioned, reviewed in PRs, shared with the whole team,
   surviving any reindex. That is what makes the memory multiplayer: git is the
   coordination layer.
-- **Small tool surface.** Six tools, each answering one question, so a weak
+- **Small tool surface.** Seven tools, each answering one question, so a weak
   model can't get lost in them.
 
 ## Skills
@@ -154,9 +155,10 @@ Atlas ships with short skills that assume the map exists and do nothing else
 3. **Server** — one Atlas per repo, tracking the remote, reindexing on push;
    every agent on the team connects to the same endpoint. *(done)*
 4. **Knowledge factory** — working agents flag missing or wrong knowledge instead
-   of rewriting it. A scheduled curator reviews flags, merged PRs, issues,
-   and agent run traces, then proposes updates to notes and skills for maintainers
-   to approve before merging.
+   of rewriting it (`atlas_flag`, `atlas flags list` — *done*). A scheduled
+   curator reviews flags, merged PRs, issues, and agent run traces, then
+   proposes updates to notes and skills for maintainers to approve before
+   merging.
 5. **Peers** — each Atlas publishes a manifest (repo, exposed modules, endpoint);
    an Atlas forwards queries for symbols it doesn't own to its peers, so a
    multi-repo system reads as one map.

@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from . import __version__
+from .flags import load_flags
 from .indexer import index_repo
 from .server import DB_REL, build_server, main as serve_main
 from .store import Store, open_store
@@ -81,6 +82,37 @@ def cmd_query(args: argparse.Namespace) -> None:
         print(getattr(item, "text", item))
 
 
+def _sanitize_terminal(text: str) -> str:
+    """Replace C0/C1 control characters so flag text cannot inject terminal escapes."""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F:
+            out.append(" " if ch in ("\t", "\r", "\n") else f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def cmd_flags_list(args: argparse.Namespace) -> None:
+    repo = Path(args.repo).resolve()
+    flags = load_flags(repo, only_open=args.open)
+    if not flags:
+        print("No open flags." if args.open else "No flags.")
+        return
+    for f in flags:
+        meta = [_sanitize_terminal(f.created_at)]
+        if f.commit:
+            meta.append(f"commit={_sanitize_terminal(f.commit[:12])}")
+        if f.agent:
+            meta.append(f"agent={_sanitize_terminal(f.agent)}")
+        print(
+            f"[{_sanitize_terminal(f.status)}] {_sanitize_terminal(f.kind):<7} "
+            f"{_sanitize_terminal(f.target)}  — {_sanitize_terminal(f.detail)} "
+            f"({', '.join(meta)}) [id={_sanitize_terminal(f.id)}]"
+        )
+
+
 def _run_bench(bench_args: list[str]) -> None:
     try:
         from harness.runner import bench_main
@@ -120,6 +152,13 @@ def main(argv: list[str] | None = None) -> None:
     c.add_argument("tool")
     c.add_argument("args", nargs="*")
     c.set_defaults(fn=cmd_query)
+
+    d = sub.add_parser("flags", help="inspect knowledge-gap flags recorded by agents")
+    d_sub = d.add_subparsers(dest="flags_cmd", required=True)
+    dl = d_sub.add_parser("list", help="list recorded flags")
+    dl.add_argument("repo", nargs="?", default=".")
+    dl.add_argument("--open", action="store_true", help="show only open flags")
+    dl.set_defaults(fn=cmd_flags_list)
 
     sub.add_parser("bench", help="run the 4-arm issue replay benchmark")
 
