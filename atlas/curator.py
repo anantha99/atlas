@@ -837,10 +837,12 @@ def build_unified_diff(
     proposal: CurateProposal,
     *,
     write_root: Path | None = None,
+    state_dir: Path | None = None,
 ) -> str:
-    """Compute a unified diff for all proposed edits and flag resolutions without mutating disk."""
-    target_root = (write_root or repo).resolve()
-    same_repo = target_root == repo.resolve()
+    """Compute a unified diff for all proposed edits and in-repo flag resolutions without mutating disk."""
+    repo_root = repo.resolve()
+    target_root = (write_root or repo_root).resolve()
+    flag_root = (state_dir or repo_root).resolve()
     chunks: list[str] = []
 
     for edit in proposal.edits:
@@ -857,7 +859,7 @@ def build_unified_diff(
         if text:
             chunks.append(text)
 
-    if same_repo:
+    if flag_root == target_root:
         flag_update = _build_flag_resolution_content(target_root, proposal.resolved_flag_ids)
         if flag_update is not None:
             rel, before, after = flag_update
@@ -880,6 +882,7 @@ def apply_proposal(
     *,
     write_root: Path | None = None,
     state_dir: Path | None = None,
+    resolve_external_flags: bool = True,
 ) -> list[str]:
     """Write validated edits to ``write_root`` (default ``repo``) and resolve flags in ``state_dir`` (default ``repo``)."""
     repo_root = repo.resolve()
@@ -893,9 +896,12 @@ def apply_proposal(
         target.write_text(edit.content, encoding="utf-8")
         touched.append(edit.path)
 
-    rel = resolve_flags(flag_root, proposal.resolved_flag_ids)
-    if rel is not None and target_root == flag_root:
-        touched.append(rel)
+    if flag_root == target_root:
+        rel = resolve_flags(flag_root, proposal.resolved_flag_ids)
+        if rel is not None:
+            touched.append(rel)
+    elif resolve_external_flags:
+        resolve_flags(flag_root, proposal.resolved_flag_ids)
 
     return touched
 
@@ -971,7 +977,13 @@ def _open_branch_and_pr(
         _git("checkout", "-b", branch, start_point, cwd=git_root)
     else:
         _git("checkout", "-b", branch, cwd=git_root)
-    touched = apply_proposal(repo, proposal, write_root=git_root, state_dir=state_dir)
+    touched = apply_proposal(
+        repo,
+        proposal,
+        write_root=git_root,
+        state_dir=state_dir,
+        resolve_external_flags=False,
+    )
     if not touched:
         return branch, None
 
@@ -986,6 +998,10 @@ def _open_branch_and_pr(
         cwd=git_root,
     )
     _git("push", "-u", "origin", branch, cwd=git_root)
+
+    flag_root = (state_dir or repo_root).resolve()
+    if flag_root != git_root:
+        resolve_flags(flag_root, proposal.resolved_flag_ids)
 
     title = f"Atlas curator: {len(proposal.edits)} knowledge update(s)"
     body = format_pr_body(proposal, prove_summary=prove_summary)
@@ -1046,7 +1062,12 @@ def run_curate(
     curator: CuratorClient = client or (StubCurator() if use_stub else OpenAICompatCurator(model=model))
     raw_proposal = curator.propose(inputs)
     proposal = validate_proposal(inputs, raw_proposal)
-    diff = build_unified_diff(inputs.repo, proposal, write_root=write_root)
+    diff = build_unified_diff(
+        inputs.repo,
+        proposal,
+        write_root=write_root,
+        state_dir=inputs.state_dir,
+    )
     prove_summary = prove_fn(inputs.repo, proposal) if (prove_fn and proposal.edits) else None
 
     if dry_run or not proposal.edits:

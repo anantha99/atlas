@@ -413,6 +413,17 @@ def test_external_state_flags_visible_to_cli_and_curator(tmp_path: Path, capsys)
     assert len(res.proposal.resolved_flag_ids) == 1
     assert res.proposal.edits
     assert "Document startup invariants" in res.diff
+    # External-state flags must NOT be written into the source repository's unified patch
+    assert ".atlas/flags/flags.jsonl" not in res.diff
+
+    # If git push fails during non-dry-run curate, external flags stay open for the next run
+    import pytest
+    from atlas.flags import load_flags
+
+    with pytest.raises(subprocess.CalledProcessError):
+        run_curate(repo, dry_run=False, use_stub=True, offline=True, state_dir=state_dir)
+    still_open = load_flags(state_dir, only_open=True)
+    assert len(still_open) == 1
 
 
 def test_downstream_peer_unavailable_propagates_to_caller(tmp_path: Path) -> None:
