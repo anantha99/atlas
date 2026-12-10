@@ -742,7 +742,19 @@ def _open_branch_and_pr(
     if branch in PROTECTED_BRANCHES:
         raise RuntimeError(f"Refusing to push to protected branch: {branch}")
 
-    _git("checkout", "-b", branch, cwd=repo)
+    start_point = None
+    for candidate in (f"origin/{base_branch}", base_branch):
+        try:
+            _git("rev-parse", "--verify", candidate, cwd=repo)
+            start_point = candidate
+            break
+        except subprocess.CalledProcessError:
+            continue
+
+    if start_point:
+        _git("checkout", "-b", branch, start_point, cwd=repo)
+    else:
+        _git("checkout", "-b", branch, cwd=repo)
     touched = apply_proposal(repo, proposal)
     if not touched:
         return branch, None
