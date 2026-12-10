@@ -629,9 +629,16 @@ class StubCurator:
                 verified_commit=inputs.head_sha,
                 status="active",
             )
+            summary_path = f"{NOTES_DIR}/recent-changes.md"
+            if using_overlay and ((repo_root / summary_path).exists() or (repo_root / summary_path).is_symlink()):
+                summary_path = f"{NOTES_DIR}/recent-changes-overlay.md"
+                counter = 2
+                while (repo_root / summary_path).exists() or (repo_root / summary_path).is_symlink():
+                    summary_path = f"{NOTES_DIR}/recent-changes-overlay-{counter}.md"
+                    counter += 1
             proposal.edits.append(
                 ProposedEdit(
-                    path=f"{NOTES_DIR}/recent-changes.md",
+                    path=summary_path,
                     content=content,
                     summary=f"Summarize {len(top)} recent change(s)",
                     citations=cites,
