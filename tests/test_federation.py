@@ -475,3 +475,17 @@ def test_peer_credentials_scrubbed_from_manifest_and_warnings(tmp_path: Path) ->
     assert "supersecret" not in text
     assert "alice" not in text
     assert "http://127.0.0.1:9999" in text
+
+
+def test_default_workdir_preserves_main_and_separates_other_branches(tmp_path: Path) -> None:
+    """Standalone RepoTracker(url, branch='main') keeps legacy hash while other branches differ."""
+    from atlas.tracker import default_workdir_for
+
+    url = "https://github.com/example/repo.git"
+    legacy = default_workdir_for(url, base_dir=tmp_path)
+    main_dir = default_workdir_for(url, base_dir=tmp_path, branch="main")
+    v2_dir = default_workdir_for(url, base_dir=tmp_path, branch="v2")
+    hub_dir = default_workdir_for(url, base_dir=tmp_path, branch="main", slug="example/repo")
+    assert main_dir == legacy
+    assert v2_dir != legacy
+    assert hub_dir != legacy

@@ -35,7 +35,7 @@ def default_workdir_for(
     slug: str | None = None,
 ) -> Path:
     key = url
-    if branch is not None or slug is not None:
+    if slug is not None or (branch is not None and branch != "main"):
         key = f"{url}\0{branch or ''}\0{slug or ''}"
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
     root = base_dir or (Path.cwd() / ".atlas-workdirs")
