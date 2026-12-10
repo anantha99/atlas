@@ -103,7 +103,8 @@ def _sanitize_terminal(text: str) -> str:
 
 def cmd_flags_list(args: argparse.Namespace) -> None:
     repo = Path(args.repo).resolve()
-    flags = load_flags(repo, only_open=args.open)
+    flag_root = resolve_state_dir(args.state_dir) or repo
+    flags = load_flags(flag_root, only_open=args.open)
     if not flags:
         print("No open flags." if args.open else "No flags.")
         return
@@ -175,6 +176,7 @@ def cmd_curate(args: argparse.Namespace) -> None:
         base_branch=args.base,
         offline=args.offline,
         overlay=args.overlay,
+        state_dir=args.state_dir,
     )
     if args.output and res.diff:
         Path(args.output).write_text(res.diff, encoding="utf-8")
@@ -258,6 +260,7 @@ def main(argv: list[str] | None = None) -> None:
     dl = d_sub.add_parser("list", help="list recorded flags")
     dl.add_argument("repo", nargs="?", default=".")
     dl.add_argument("--open", action="store_true", help="show only open flags")
+    dl.add_argument("--state-dir", default=None, help="external state directory where runtime flags are stored")
     dl.set_defaults(fn=cmd_flags_list)
 
     e = sub.add_parser("curate", help="draft note/skill updates from flags, PRs, and traces")
@@ -271,6 +274,7 @@ def main(argv: list[str] | None = None) -> None:
     e.add_argument("--output", default=None, help="optional path to write the unified diff patch")
     e.add_argument("--offline", action="store_true", help="skip GitHub API and use local git log")
     e.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    e.add_argument("--state-dir", default=None, help="external state directory where runtime flags are stored")
     e.set_defaults(fn=cmd_curate)
 
     sub.add_parser("bench", help="run the 4-arm issue replay benchmark")

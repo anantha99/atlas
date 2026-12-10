@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from .config import AtlasConfig, load_config, resolve_overlay
+from .config import AtlasConfig, load_config, resolve_overlay, resolve_state_dir
 from .flags import FLAGS_DIR, FLAGS_FILE, Flag, load_flags, resolve_flags
 from .notes import (
     NOTES_DIR,
@@ -66,6 +66,7 @@ class CurateInputs:
     config: AtlasConfig = field(default_factory=AtlasConfig)
     stale_notes: list[StaleNote] = field(default_factory=list)
     head_sha: str | None = None
+    state_dir: Path | None = None
 
 
 @dataclass
@@ -281,13 +282,15 @@ def collect_inputs(
     traces_path: Path | None = None,
     offline: bool = False,
     overlay: Path | str | None = None,
+    state_dir: Path | str | None = None,
     trace_loader: Callable[[Path | None], list[dict[str, Any]]] | None = None,
 ) -> CurateInputs:
     """Gather open flags, recent PRs/issues (or git commits), traces, notes, stale notes, and skills."""
     repo = repo.resolve()
     ov = resolve_overlay(overlay)
+    flag_root = resolve_state_dir(state_dir) or repo
     config = load_config(repo, overlay=ov)
-    flags = load_flags(repo, only_open=True)
+    flags = load_flags(flag_root, only_open=True)
     notes = load_notes(repo, overlay=ov)
     stale_notes = detect_stale_notes(repo, notes)
     skills = load_skills(repo, overlay=ov)
@@ -326,6 +329,7 @@ def collect_inputs(
         config=config,
         stale_notes=stale_notes,
         head_sha=head_sha,
+        state_dir=flag_root,
     )
 
 
@@ -875,10 +879,12 @@ def apply_proposal(
     proposal: CurateProposal,
     *,
     write_root: Path | None = None,
+    state_dir: Path | None = None,
 ) -> list[str]:
-    """Write validated edits to ``write_root`` (default ``repo``) and resolve flags in ``repo``."""
+    """Write validated edits to ``write_root`` (default ``repo``) and resolve flags in ``state_dir`` (default ``repo``)."""
     repo_root = repo.resolve()
     target_root = (write_root or repo_root).resolve()
+    flag_root = (state_dir or repo_root).resolve()
     touched: list[str] = []
 
     for edit in proposal.edits:
@@ -887,8 +893,8 @@ def apply_proposal(
         target.write_text(edit.content, encoding="utf-8")
         touched.append(edit.path)
 
-    rel = resolve_flags(repo_root, proposal.resolved_flag_ids)
-    if rel is not None and target_root == repo_root:
+    rel = resolve_flags(flag_root, proposal.resolved_flag_ids)
+    if rel is not None and target_root == flag_root:
         touched.append(rel)
 
     return touched
@@ -927,6 +933,7 @@ def _open_branch_and_pr(
     base_branch: str = "main",
     prove_summary: str | None = None,
     write_root: Path | None = None,
+    state_dir: Path | None = None,
 ) -> tuple[str, str | None]:
     repo_root = repo.resolve()
     git_root = (write_root or repo).resolve()
@@ -964,7 +971,7 @@ def _open_branch_and_pr(
         _git("checkout", "-b", branch, start_point, cwd=git_root)
     else:
         _git("checkout", "-b", branch, cwd=git_root)
-    touched = apply_proposal(repo, proposal, write_root=git_root)
+    touched = apply_proposal(repo, proposal, write_root=git_root, state_dir=state_dir)
     if not touched:
         return branch, None
 
@@ -1020,6 +1027,7 @@ def run_curate(
     base_branch: str = "main",
     offline: bool = False,
     overlay: Path | str | None = None,
+    state_dir: Path | str | None = None,
     client: CuratorClient | None = None,
     trace_loader: Callable[[Path | None], list[dict[str, Any]]] | None = None,
     prove_fn: Callable[[Path, CurateProposal], str | None] | None = None,
@@ -1031,6 +1039,7 @@ def run_curate(
         traces_path=traces_path,
         offline=offline or use_stub,
         overlay=overlay,
+        state_dir=state_dir,
         trace_loader=trace_loader,
     )
     write_root = inputs.overlay or inputs.repo
@@ -1049,6 +1058,7 @@ def run_curate(
         base_branch=base_branch,
         prove_summary=prove_summary,
         write_root=write_root,
+        state_dir=inputs.state_dir,
     )
     return CurateResult(
         proposal=proposal,

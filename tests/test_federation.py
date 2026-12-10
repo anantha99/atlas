@@ -385,3 +385,31 @@ def test_hub_parent_slug_does_not_shadow_nested_slug(tmp_path: Path) -> None:
         assert m_child["repo"] == "pallets/flask"
     finally:
         srv.stop()
+
+
+def test_external_state_flags_visible_to_cli_and_curator(tmp_path: Path, capsys) -> None:
+    """Flags written under --state-dir are visible to `atlas flags list` and `atlas curate`."""
+    from atlas.cli import main as cli_main
+    from atlas.curator import run_curate
+    from atlas.server import build_server
+
+    repo = _make_repo(tmp_path / "repo", {"app.py": "def run():\n    return 1\n"})
+    state_dir = tmp_path / "ext_state"
+
+    mcp = build_server(repo, state_dir=state_dir)
+    asyncio.run(
+        mcp.call_tool(
+            "atlas_flag",
+            {"kind": "missing", "target": "app.py", "detail": "Document startup invariants"},
+        )
+    )
+    assert not (repo / ".atlas").exists()
+
+    cli_main(["flags", "list", str(repo), "--state-dir", str(state_dir)])
+    listed = capsys.readouterr().out
+    assert "Document startup invariants" in listed
+
+    res = run_curate(repo, dry_run=True, use_stub=True, offline=True, state_dir=state_dir)
+    assert len(res.proposal.resolved_flag_ids) == 1
+    assert res.proposal.edits
+    assert "Document startup invariants" in res.diff
