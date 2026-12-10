@@ -489,3 +489,20 @@ def test_default_workdir_preserves_main_and_separates_other_branches(tmp_path: P
     assert main_dir == legacy
     assert v2_dir != legacy
     assert hub_dir != legacy
+
+
+def test_hub_rejects_nested_slug_colliding_with_parent_reserved_route(tmp_path: Path) -> None:
+    """Mounting 'team' and 'team/peer' is rejected because it would shadow '/repos/team/peer/query'."""
+    import pytest
+    from atlas.hub import HubRepoSpec
+
+    r1 = _make_repo(tmp_path / "r1", {"a.py": "def a():\n    return 1\n"})
+    r2 = _make_repo(tmp_path / "r2", {"b.py": "def b():\n    return 2\n"})
+    with pytest.raises(ValueError, match="conflicts with reserved endpoint"):
+        build_hub_app(
+            [
+                HubRepoSpec(slug="team", path=r1),
+                HubRepoSpec(slug="team/peer", path=r2),
+            ],
+            state_root=tmp_path / "state",
+        )

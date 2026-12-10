@@ -33,6 +33,21 @@ from .server import Atlas, build_http_app
 from .tracker import RepoTracker, default_workdir_for
 
 _VALID_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_RESERVED_SUBROUTES = frozenset({"mcp", "manifest", "healthz", "peer", "webhook"})
+
+
+def _check_slug_conflicts(slugs: list[str]) -> None:
+    """Reject nested slugs that would shadow a parent slug's reserved sub-endpoints."""
+    slug_set = set(slugs)
+    for slug in slugs:
+        parts = slug.split("/")
+        for idx in range(1, len(parts)):
+            parent = "/".join(parts[:idx])
+            if parent in slug_set and parts[idx] in _RESERVED_SUBROUTES:
+                raise ValueError(
+                    f"Hub repo slug {slug!r} conflicts with reserved endpoint "
+                    f"'/repos/{parent}/{parts[idx]}' of parent slug {parent!r}."
+                )
 
 
 def _slug_state_dir(root: Path, slug: str) -> Path:
@@ -123,6 +138,7 @@ def load_hub_config(config_path: Path) -> list[HubRepoSpec]:
                 webhook_secret=secret,
             )
         )
+    _check_slug_conflicts([s.slug for s in specs])
     return specs
 
 
@@ -158,6 +174,11 @@ def build_hub_app(
         res = target.atlas.handle_peer_query(tool, args, visited=visited, hops=hops)
         res.peer_url = peer_url
         return res
+
+    normalized_slugs = [_validate_slug(s.slug) for s in specs]
+    if len(set(normalized_slugs)) != len(normalized_slugs):
+        raise ValueError("Duplicate repo slug in hub specs.")
+    _check_slug_conflicts(normalized_slugs)
 
     effective_state_root = state_root.resolve() if state_root is not None else resolve_state_dir(None)
     mount_entries: list[tuple[str, Mount]] = []
