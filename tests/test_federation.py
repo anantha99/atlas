@@ -528,6 +528,10 @@ def test_hub_rejects_nested_slug_colliding_with_parent_reserved_route(tmp_path: 
     )
     assert sorted(mounted) == ["team", "team/manifest/tools"]
 
+    # Slugs ending in 'mcp' or 'manifest' are rejected because peer base URLs strip those suffixes
+    with pytest.raises(ValueError, match="reserved segment"):
+        build_hub_app([HubRepoSpec(slug="team/manifest/mcp", path=r1)], state_root=tmp_path / "state3")
+
 
 def test_malformed_peer_url_does_not_break_manifest_or_peer_fallback(tmp_path: Path) -> None:
     """Malformed IPv6/port peer URLs do not crash manifest() or block subsequent valid peers."""

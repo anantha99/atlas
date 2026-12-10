@@ -87,10 +87,18 @@ class MountedRepo:
     tracker: RepoTracker | None = None
 
 
+_RESERVED_TERMINAL_SEGMENTS = frozenset({"mcp", "manifest"})
+
+
 def _validate_slug(slug: str) -> str:
     clean = slug.strip().strip("/")
-    if not clean or ".." in clean.split("/") or not _VALID_SLUG_RE.match(clean):
+    parts = clean.split("/") if clean else []
+    if not clean or ".." in parts or not _VALID_SLUG_RE.match(clean):
         raise ValueError(f"Invalid hub repo slug: {slug!r}")
+    if parts[-1] in _RESERVED_TERMINAL_SEGMENTS:
+        raise ValueError(
+            f"Invalid hub repo slug {slug!r}: cannot end with reserved segment {parts[-1]!r}"
+        )
     return clean
 
 
