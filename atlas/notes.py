@@ -232,7 +232,7 @@ def _changed_files_since(repo: Path, commit: str) -> list[str] | None:
         return None
     try:
         proc = subprocess.run(
-            ["git", "diff", "--name-only", f"{commit}..HEAD"],
+            ["git", "-c", "core.quotePath=false", "diff", "--name-status", "-z", f"{commit}..HEAD"],
             cwd=str(repo),
             capture_output=True,
             text=True,
@@ -242,7 +242,29 @@ def _changed_files_since(repo: Path, commit: str) -> list[str] | None:
         return None
     if proc.returncode != 0:
         return None
-    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    tokens = proc.stdout.split("\0")
+    changed: list[str] = []
+    seen: set[str] = set()
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        if not status:
+            i += 1
+            continue
+        code = status[0]
+        if code in ("R", "C") and i + 2 < len(tokens):
+            paths = (tokens[i + 1], tokens[i + 2])
+            i += 3
+        elif i + 1 < len(tokens):
+            paths = (tokens[i + 1],)
+            i += 2
+        else:
+            break
+        for p in paths:
+            if p and p not in seen:
+                seen.add(p)
+                changed.append(p)
+    return changed
 
 
 def _tag_matches_changed(tag: str, changed_files: list[str]) -> list[str]:
