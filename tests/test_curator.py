@@ -185,3 +185,40 @@ def test_curate_cli_dry_run_and_parse_github_repo(tmp_path: Path):
     assert "Explain entry point" in proc.stdout
     assert patch_file.is_file()
     assert "b/.atlas/notes/" in patch_file.read_text(encoding="utf-8")
+
+
+def test_curate_merges_shared_skill_flags_and_blocks_symlinked_dirs(tmp_path: Path, monkeypatch):
+    from atlas.curator import DEFAULT_OPENAI_CURATOR_MODEL, _resolve_llm_config
+
+    repo = _init_repo(tmp_path)
+    _, f1 = write_flag(repo, "stale", "skills/fix-issue/SKILL.md", "First skill update")
+    _, f2 = write_flag(repo, "missing", "skills/fix-issue/SKILL.md", "Second skill update")
+
+    res = run_curate(repo, dry_run=True, use_stub=True)
+    skill_edits = [e for e in res.proposal.edits if e.path == "skills/fix-issue/SKILL.md"]
+    assert len(skill_edits) == 1
+    assert "First skill update" in skill_edits[0].content
+    assert "Second skill update" in skill_edits[0].content
+    assert set(skill_edits[0].citations) == {f"flag:{f1.id}", f"flag:{f2.id}"}
+
+    # Symlinked parent directory under .atlas/notes/ is rejected
+    notes_dir = repo / ".atlas" / "notes"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    (notes_dir / "linked").symlink_to(repo)
+    with pytest.raises(ValueError, match="symlink"):
+        validate_edit_path(repo, ".atlas/notes/linked/README.md")
+
+    # OpenAI-only configuration defaults to an OpenAI model
+    for k in (
+        "ATLAS_CURATOR_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ATLAS_CURATOR_MODEL",
+        "ATLAS_BENCH_FRONTIER_MODEL",
+        "ATLAS_CURATOR_BASE_URL",
+        "OPENAI_BASE_URL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    model, _key, base_url = _resolve_llm_config()
+    assert model == DEFAULT_OPENAI_CURATOR_MODEL
+    assert "api.openai.com" in base_url
