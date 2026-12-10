@@ -321,3 +321,31 @@ def test_hub_isolates_state_for_env_state_dir_and_similar_slugs(tmp_path: Path, 
     found2_other, _ = a2.query_symbol("only_in_slash")
     assert found1 and not found1_other
     assert found2 and not found2_other
+
+
+def test_hub_tracked_branches_use_separate_checkouts(tmp_path: Path) -> None:
+    """Two hub entries tracking different branches of the same remote get distinct checkouts."""
+    from atlas.hub import HubRepoSpec
+
+    origin = _make_repo(tmp_path / "origin", {"mod.py": "def only_on_main():\n    return 1\n"})
+    _git(origin, "checkout", "-b", "v2")
+    (origin / "mod.py").write_text("def only_on_v2():\n    return 2\n", encoding="utf-8")
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-m", "v2 branch")
+    _git(origin, "checkout", "main")
+
+    _, mounted = build_hub_app(
+        [
+            HubRepoSpec(slug="org/repo-main", track=str(origin), branch="main"),
+            HubRepoSpec(slug="org/repo-v2", track=str(origin), branch="v2"),
+        ],
+        state_root=tmp_path / "hub_state",
+    )
+    m_main = mounted["org/repo-main"]
+    m_v2 = mounted["org/repo-v2"]
+    assert m_main.atlas.repo != m_v2.atlas.repo
+
+    assert m_main.atlas.query_symbol("only_on_main")[0]
+    assert not m_main.atlas.query_symbol("only_on_v2")[0]
+    assert m_v2.atlas.query_symbol("only_on_v2")[0]
+    assert not m_v2.atlas.query_symbol("only_on_main")[0]

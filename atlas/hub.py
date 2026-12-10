@@ -30,7 +30,7 @@ from starlette.routing import Mount, Route
 from .config import resolve_state_dir
 from .federation import DEFAULT_PEER_TIMEOUT, PeerResult
 from .server import Atlas, build_http_app
-from .tracker import RepoTracker
+from .tracker import RepoTracker, default_workdir_for
 
 _VALID_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
@@ -165,7 +165,16 @@ def build_hub_app(
         slug = _validate_slug(spec.slug)
         tracker: RepoTracker | None = None
         if spec.track:
-            tracker = RepoTracker(spec.track, branch=spec.branch, workdir=spec.path)
+            checkout_dir = spec.path
+            if checkout_dir is None:
+                checkout_base = (effective_state_root / "_checkouts") if effective_state_root is not None else None
+                checkout_dir = default_workdir_for(
+                    spec.track,
+                    base_dir=checkout_base,
+                    branch=spec.branch,
+                    slug=slug,
+                )
+            tracker = RepoTracker(spec.track, branch=spec.branch, workdir=checkout_dir)
             repo_path = tracker.ensure_cloned()
         elif spec.path is not None:
             repo_path = spec.path
