@@ -51,7 +51,7 @@ def test_mcp_tool_list(tmp_path: Path):
     tools = asyncio.run(server.list_tools())
     assert {tool.name for tool in tools} == {
         "atlas_overview", "atlas_search", "atlas_symbol", "atlas_dependents",
-        "atlas_module", "atlas_note", "atlas_flag",
+        "atlas_module", "atlas_requirement", "atlas_note", "atlas_flag",
     }
 
 
