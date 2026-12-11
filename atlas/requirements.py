@@ -348,7 +348,7 @@ class GitHubProvider(RequirementProvider):
             url=str(data.get("html_url") or ""),
         )
         files: list[str] = []
-        if state != "closed" and not _commit_exists(repo, merge_sha):
+        if state != "closed" and not _commit_has_local_diff(repo, merge_sha):
             f_status, f_data = self._get(f"/repos/{slug}/pulls/{pr_number}/files?per_page=100")
             if f_status in (401, 403, 429) or f_status >= 500:
                 msg = f_data.get("message", str(f_data)) if isinstance(f_data, dict) else str(f_data)
@@ -389,9 +389,19 @@ def _commit_exists(repo: Path, sha: str) -> bool:
     return out == "commit"
 
 
+def _commit_has_local_diff(repo: Path, sha: str) -> bool:
+    """Return True if ``sha`` exists locally and is not a shallow-graft boundary commit."""
+    if not _commit_exists(repo, sha):
+        return False
+    if git(repo, "rev-parse", "--verify", f"{sha}^") is not None:
+        return True
+    # No parent locally: safe only when this is a genuine root commit (not a shallow repo)
+    return git(repo, "rev-parse", "--is-shallow-repository") != "true"
+
+
 def commit_changed_lines(repo: Path, sha: str) -> dict[str, list[tuple[int, int]]]:
     """Return ``{file_path: [(line_start, line_end), ...]}`` changed by ``sha``."""
-    if not _commit_exists(repo, sha):
+    if not _commit_has_local_diff(repo, sha):
         return {}
     result: dict[str, list[tuple[int, int]]] = {}
 
