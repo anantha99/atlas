@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import AtlasConfig, load_config
-from .indexer import git
+from .indexer import EXTENSIONS, extract, git
 from .store import RequirementLink, RequirementPR, RequirementRecord, Store
 
 GITHUB_API_BASE = "https://api.github.com"
@@ -463,19 +463,44 @@ def _scope_hints_from_issue(raw: RawRequirement, scopes: list[str]) -> list[str]
     return matched
 
 
-def _symbols_for_hunks(store: Store, file_path: str, hunks: list[tuple[int, int]]) -> list[str]:
-    syms = store.file_symbols(file_path)
-    if not syms or not hunks:
+def _symbols_for_hunks(
+    repo: Path,
+    sha: str,
+    store: Store,
+    file_path: str,
+    hunks: list[tuple[int, int]],
+) -> list[str]:
+    if not hunks:
         return []
+    # Extract symbols from the file at commit `sha` so later line shifts in HEAD
+    # cannot cause commit hunk line ranges to match unrelated symbols.
+    lang = EXTENSIONS.get(Path(file_path).suffix)
+    sym_ranges: list[tuple[str, int, int]] = []
+    if lang and _commit_exists(repo, sha):
+        try:
+            blob = subprocess.run(
+                ["git", "-C", str(repo), "show", f"{sha}:{file_path}"],
+                capture_output=True,
+                check=True,
+            ).stdout
+            extracted, _ = extract(lang, blob)
+            sym_ranges = [(s.qualname, s.line_start, s.line_end) for s in extracted]
+        except Exception:
+            sym_ranges = []
+    if not sym_ranges:
+        sym_ranges = [
+            (str(s["qualname"]), int(s["line_start"]), int(s["line_end"]))
+            for s in store.file_symbols(file_path)
+        ]
+    if not sym_ranges:
+        return []
+
     matched: list[str] = []
-    for s in syms:
-        s_start = int(s["line_start"])
-        s_end = int(s["line_end"])
+    for qualname, s_start, s_end in sym_ranges:
         for h_start, h_end in hunks:
             if h_start <= s_end and h_end >= s_start:
-                q = str(s["qualname"])
-                if q not in matched:
-                    matched.append(q)
+                if qualname not in matched:
+                    matched.append(qualname)
                 break
     return matched
 
@@ -509,7 +534,7 @@ def link_requirement(
         seen_commits.add(sha)
         for fpath, hunks in changed.items():
             mod = resolve_module_for_path(fpath, scopes=cfg.scopes)
-            sym_names = _symbols_for_hunks(store, fpath, hunks)
+            sym_names = _symbols_for_hunks(repo, sha, store, fpath, hunks)
             if sym_names:
                 for q in sym_names:
                     links.append(RequirementLink(module=mod, file_path=fpath, symbol_qualname=q, pr_number=pr_number))
