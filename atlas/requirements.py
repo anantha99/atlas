@@ -92,6 +92,22 @@ def parse_github_slug(remote_url: str) -> str | None:
     return None
 
 
+def _extract_slug_from_issue(issue: dict[str, Any], fallback: str) -> str:
+    """Resolve the canonical ``owner/repo`` from a GitHub issue payload (handles renames)."""
+    repo_url = issue.get("repository_url")
+    if isinstance(repo_url, str) and "/repos/" in repo_url:
+        _, _, tail = repo_url.partition("/repos/")
+        parts = [p for p in tail.strip("/").split("/") if p]
+        if len(parts) >= 2:
+            return f"{parts[0]}/{parts[1]}"
+    html_url = issue.get("html_url")
+    if isinstance(html_url, str):
+        parsed = parse_github_slug(html_url)
+        if parsed:
+            return parsed
+    return fallback
+
+
 def _source_matches_slug(src: dict[str, Any], slug: str) -> bool:
     """Return False if a GitHub timeline source explicitly belongs to another repository."""
     target = slug.strip().lower()
@@ -239,7 +255,8 @@ class GitHubProvider(RequirementProvider):
                 for lb in (issue.get("labels") or [])
                 if isinstance(lb, dict) and lb.get("name")
             ]
-            prs, pr_files, commits = self._linked_prs_for_issue(repo, slug, num, pr_cache)
+            issue_slug = _extract_slug_from_issue(issue, slug)
+            prs, pr_files, commits = self._linked_prs_for_issue(repo, issue_slug, num, pr_cache)
             results.append(
                 RawRequirement(
                     provider=self.name,
