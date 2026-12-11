@@ -589,12 +589,18 @@ def _symbols_for_hunks(
     return matched
 
 
-def _compute_status(state: str, prs: list[RequirementPR], links: list[RequirementLink]) -> str:
+def _compute_status(
+    state: str,
+    prs: list[RequirementPR],
+    links: list[RequirementLink],
+    commits: list[str] | None = None,
+) -> str:
     has_merged_pr = any(pr.state == "merged" for pr in prs)
     has_open_pr = any(pr.state == "open" for pr in prs)
     has_code_links = any(bool(lk.file_path) for lk in links)
+    has_closing_commit = bool(commits)
     if state == "closed":
-        return "implemented" if (has_merged_pr or has_code_links) else "unimplemented"
+        return "implemented" if (has_merged_pr or has_code_links or has_closing_commit) else "unimplemented"
     if has_open_pr or has_merged_pr or has_code_links:
         return "in_progress"
     return "unimplemented"
@@ -652,7 +658,7 @@ def link_requirement(
         for sc in _scope_hints_from_issue(raw, cfg.scopes):
             links.append(RequirementLink(module=sc))
 
-    status = _compute_status(raw.state, raw.prs, links)
+    status = _compute_status(raw.state, raw.prs, links, raw.commits)
     return RequirementRecord(
         provider=raw.provider,
         external_id=raw.external_id,
