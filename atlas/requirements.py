@@ -206,8 +206,8 @@ class GitHubProvider(RequirementProvider):
                 f"/repos/{slug}/issues?state={urllib.parse.quote(state)}"
                 f"&per_page={per_page}&page={page}&sort=updated&direction=desc"
             )
-            if status in (404, 410):
-                # Repo has issues disabled or no issues endpoint
+            if status == 410:
+                # Repo explicitly has GitHub Issues disabled
                 return []
             if status >= 400:
                 msg = data.get("message", str(data)) if isinstance(data, dict) else str(data)
