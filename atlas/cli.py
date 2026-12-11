@@ -12,13 +12,15 @@ from .curator import format_pr_body, run_curate
 from .flags import load_flags
 from .indexer import index_repo
 from .notes import detect_stale_notes, load_notes
+from .config import resolve_state_dir
 from .server import DB_REL, build_server, main as serve_main
 from .store import Store, open_store
 
 
 def cmd_index(args: argparse.Namespace) -> None:
     repo = Path(args.repo).resolve()
-    store = open_store(repo, DB_REL)
+    state_root = resolve_state_dir(args.state_dir) or repo
+    store = open_store(state_root, DB_REL)
     t = time.time()
     res = index_repo(repo, store)
     s = store.stats()
@@ -38,6 +40,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
         interval=args.interval,
         workdir=args.workdir,
         overlay=args.overlay,
+        state_dir=args.state_dir,
+        repos_config=args.repos,
     )
 
 
@@ -79,7 +83,7 @@ def cmd_query(args: argparse.Namespace) -> None:
             print(text)
         return
 
-    server = build_server(Path(args.repo), overlay=args.overlay)
+    server = build_server(Path(args.repo), overlay=args.overlay, state_dir=args.state_dir)
     result = asyncio.run(server.call_tool(args.tool, kwargs))
     for item in getattr(result, "content", result):
         print(getattr(item, "text", item))
@@ -99,7 +103,8 @@ def _sanitize_terminal(text: str) -> str:
 
 def cmd_flags_list(args: argparse.Namespace) -> None:
     repo = Path(args.repo).resolve()
-    flags = load_flags(repo, only_open=args.open)
+    flag_root = resolve_state_dir(args.state_dir) or repo
+    flags = load_flags(flag_root, only_open=args.open)
     if not flags:
         print("No open flags." if args.open else "No flags.")
         return
@@ -171,6 +176,7 @@ def cmd_curate(args: argparse.Namespace) -> None:
         base_branch=args.base,
         offline=args.offline,
         overlay=args.overlay,
+        state_dir=args.state_dir,
     )
     if args.output and res.diff:
         Path(args.output).write_text(res.diff, encoding="utf-8")
@@ -212,17 +218,20 @@ def main(argv: list[str] | None = None) -> None:
 
     a = sub.add_parser("index", help="build or refresh the index")
     a.add_argument("repo", nargs="?", default=".")
+    a.add_argument("--state-dir", default=None, help="store index.db outside the repo (keeps unadopted repos clean)")
     a.set_defaults(fn=cmd_index)
 
     b = sub.add_parser("serve", help="run the MCP server (stdio by default, or --http :PORT)")
     b.add_argument("repo", nargs="?", default=".")
     b.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])
-    b.add_argument("--http", default=None, metavar="[HOST]:PORT", help="serve streamable HTTP MCP, /healthz, and /webhook")
+    b.add_argument("--http", default=None, metavar="[HOST]:PORT", help="serve streamable HTTP MCP, /healthz, /manifest, and /webhook")
     b.add_argument("--track", default=None, metavar="GIT_URL", help="clone and track a remote git repo")
     b.add_argument("--branch", default="main", help="branch to track with --track (default: main)")
     b.add_argument("--interval", type=float, default=60.0, help="poll interval in seconds with --track (0 to disable)")
     b.add_argument("--workdir", default=None, help="local checkout directory for --track")
     b.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    b.add_argument("--state-dir", default=None, help="store index.db and runtime flags outside the repo")
+    b.add_argument("--repos", default=None, metavar="HUB_YAML", help="serve multiple repos from one HTTP hub manifest")
     b.set_defaults(fn=cmd_serve)
 
     c = sub.add_parser("query", help="call a tool directly: atlas query . atlas_search query='session cookie'")
@@ -230,6 +239,7 @@ def main(argv: list[str] | None = None) -> None:
     c.add_argument("tool")
     c.add_argument("args", nargs="*")
     c.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    c.add_argument("--state-dir", default=None, help="external state directory for index.db and flags")
     c.set_defaults(fn=cmd_query)
 
     n = sub.add_parser("notes", help="inspect curated notes and check for staleness")
@@ -250,6 +260,7 @@ def main(argv: list[str] | None = None) -> None:
     dl = d_sub.add_parser("list", help="list recorded flags")
     dl.add_argument("repo", nargs="?", default=".")
     dl.add_argument("--open", action="store_true", help="show only open flags")
+    dl.add_argument("--state-dir", default=None, help="external state directory where runtime flags are stored")
     dl.set_defaults(fn=cmd_flags_list)
 
     e = sub.add_parser("curate", help="draft note/skill updates from flags, PRs, and traces")
@@ -263,6 +274,7 @@ def main(argv: list[str] | None = None) -> None:
     e.add_argument("--output", default=None, help="optional path to write the unified diff patch")
     e.add_argument("--offline", action="store_true", help="skip GitHub API and use local git log")
     e.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    e.add_argument("--state-dir", default=None, help="external state directory where runtime flags are stored")
     e.set_defaults(fn=cmd_curate)
 
     sub.add_parser("bench", help="run the 4-arm issue replay benchmark")

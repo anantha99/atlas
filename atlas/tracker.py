@@ -27,10 +27,19 @@ def _git(*args: str, cwd: Path | None = None) -> str:
     return res.stdout.strip()
 
 
-def default_workdir_for(url: str, base_dir: Path | None = None) -> Path:
-    slug = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+def default_workdir_for(
+    url: str,
+    base_dir: Path | None = None,
+    *,
+    branch: str | None = None,
+    slug: str | None = None,
+) -> Path:
+    key = url
+    if slug is not None or (branch is not None and branch != "main"):
+        key = f"{url}\0{branch or ''}\0{slug or ''}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
     root = base_dir or (Path.cwd() / ".atlas-workdirs")
-    return (root / slug).resolve()
+    return (root / digest).resolve()
 
 
 class RepoTracker:
@@ -39,7 +48,11 @@ class RepoTracker:
     def __init__(self, url: str, branch: str = "main", workdir: Path | None = None):
         self.url = url
         self.branch = branch
-        self.workdir = (workdir.resolve() if workdir is not None else default_workdir_for(url))
+        self.workdir = (
+            workdir.resolve()
+            if workdir is not None
+            else default_workdir_for(url, branch=branch)
+        )
         self._sync_lock = threading.Lock()
 
     def ensure_cloned(self) -> Path:

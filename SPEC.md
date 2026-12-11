@@ -167,6 +167,7 @@ meta:
 | `repo` | No | string | Canonical `owner/repo` identifier. |
 | `note_kinds` | No | list of strings | Custom note categories allowed in addition to the core defaults. |
 | `scopes` | No | list of strings | Domain/subsystem labels surfaced in `atlas_overview` and curator prompts. |
+| `peers` | No | list of strings or `{url}` | Peer Atlas server/manifest URLs (or `hub://<slug>` inside a multi-repo hub) queried on local misses. Also loaded from `.atlas/peers.yaml` as fallback. |
 | `test_command` | No | string | Verification command for replay/prove workflows. |
 | `curator` | No | object | Repo-specific curator guidance and policy hints. |
 | `meta` | No | object | Free-form repo metadata. |

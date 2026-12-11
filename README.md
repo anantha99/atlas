@@ -52,8 +52,11 @@ universal core + `.atlas/config.yaml` repo manifest + overlay/in-repo storage).
 When serving over HTTP:
 - MCP streamable HTTP endpoint: `http://host:8080/mcp`
 - Health check (indexed commit SHA + timestamp): `GET /healthz`
+- Federation manifest (repo URL, SHA, modules, scopes, note/stale counts): `GET /manifest`
 - GitHub push webhook (HMAC-SHA256 via `ATLAS_WEBHOOK_SECRET`): `POST /webhook`
 - Query a running HTTP server from the shell: `atlas query http://localhost:8080/mcp atlas_search query="session cookie"`
+- Multi-repo hub mode (one server for many repos + overlays): `atlas serve --http :8080 --repos hub.yaml` (serves `GET /repos` and `/repos/<slug>/{mcp,manifest,healthz,webhook}`)
+- Keep unadopted repos clean with external state storage: `--state-dir /var/lib/atlas/state` (or `ATLAS_STATE_DIR`)
 - Container deployment: `ATLAS_TRACK_URL=https://github.com/org/repo.git docker compose up --build`
 
 Claude Code:

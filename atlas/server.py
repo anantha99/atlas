@@ -21,7 +21,15 @@ from mcp.server.mcpserver import Context, MCPServer
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .config import AtlasConfig, load_config, resolve_overlay
+from .config import AtlasConfig, SPEC_VERSION, load_config, resolve_overlay, resolve_state_dir
+from .federation import (
+    ALLOWED_PEER_TOOLS,
+    DEFAULT_PEER_TIMEOUT,
+    PeerResult,
+    format_peer_results,
+    query_peers,
+    sanitize_peer_url,
+)
 from .flags import load_flags, write_flag
 from .indexer import index_repo
 from .notes import detect_stale_notes, load_notes, notes_about, write_note
@@ -30,6 +38,7 @@ from .tracker import RepoTracker
 
 DB_REL = ".atlas/index.db"
 MAX_WEBHOOK_BYTES = 1_048_576  # 1 MiB cap for webhook payloads
+MAX_PEER_QUERY_BYTES = 65_536  # 64 KiB cap for peer query payloads
 
 
 def _sanitize_repo_url(raw: str) -> str:
@@ -56,10 +65,18 @@ class Atlas:
         repo: Path,
         tracker: RepoTracker | None = None,
         overlay: Path | str | None = None,
+        state_dir: Path | str | None = None,
+        endpoint_prefix: str = "",
+        peer_timeout: float = DEFAULT_PEER_TIMEOUT,
+        local_peer_resolver=None,
     ):
         self.repo = repo.resolve()
         self.overlay = resolve_overlay(overlay)
-        self.store = open_store(self.repo, DB_REL)
+        self.state_dir = resolve_state_dir(state_dir) or self.repo
+        self.endpoint_prefix = endpoint_prefix.rstrip("/")
+        self.peer_timeout = peer_timeout
+        self.local_peer_resolver = local_peer_resolver
+        self.store = open_store(self.state_dir, DB_REL)
         self.lock = threading.Lock()
         self.tracker = tracker
         self.last_indexed_at: str | None = None
@@ -88,7 +105,10 @@ class Atlas:
 
     @property
     def config(self) -> AtlasConfig:
-        return load_config(self.repo, overlay=self.overlay)
+        trust_repo_peers = (self.tracker is None) or (
+            os.environ.get("ATLAS_ALLOW_REPO_PEERS", "").strip().lower() in ("1", "true", "yes")
+        )
+        return load_config(self.repo, overlay=self.overlay, trust_repo_peers=trust_repo_peers)
 
     @property
     def notes(self):
@@ -100,7 +120,205 @@ class Atlas:
 
     @property
     def open_flags(self):
-        return load_flags(self.repo, only_open=True)
+        return load_flags(self.state_dir, only_open=True)
+
+    @property
+    def repo_id(self) -> str:
+        cfg = self.config
+        if cfg.repo:
+            return cfg.repo
+        with self.lock:
+            remote = self.store.get_meta("git_remote")
+        if remote:
+            return _sanitize_repo_url(remote)
+        return self.repo.name
+
+    def manifest(self, *, base_url: str | None = None) -> dict[str, Any]:
+        with self.lock:
+            sha = self.store.get_meta("git_sha")
+            remote = self.store.get_meta("git_remote")
+            mods = [m["module"] for m in self.store.modules()[:50]]
+        cfg = self.config
+        notes = self.notes
+        stale = detect_stale_notes(self.repo, notes)
+        prefix = self.endpoint_prefix
+        mcp_path = f"{prefix}/mcp" if prefix else "/mcp"
+        peer_path = f"{prefix}/peer/query" if prefix else "/peer/query"
+        if base_url:
+            base = base_url.rstrip("/")
+            endpoint = f"{base}{mcp_path}"
+            peer_endpoint = f"{base}{peer_path}"
+        else:
+            endpoint = mcp_path
+            peer_endpoint = peer_path
+        return {
+            "spec_version": SPEC_VERSION,
+            "repo": self.repo_id,
+            "repo_url": _sanitize_repo_url(remote) if remote else str(self.repo),
+            "indexed_sha": sha,
+            "modules": mods,
+            "scopes": cfg.scopes,
+            "note_count": len(notes),
+            "stale_count": len(stale),
+            "overlay": self.overlay is not None,
+            "peers": [sanitize_peer_url(p) for p in cfg.peers],
+            "endpoint": endpoint,
+            "peer_query_endpoint": peer_endpoint,
+        }
+
+    def query_search(
+        self,
+        query: str,
+        limit: int = 15,
+        *,
+        visited: set[str] | None = None,
+        hops: int = 0,
+        unavailable_out: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        with self.lock:
+            rows = self.store.search(query, limit)
+        notes = notes_about(self.notes, *query.split())
+        if rows or notes:
+            out = [f"{len(rows)} symbol hits for '{query}':"]
+            for r in rows:
+                doc = f" — {r['doc'][:100]}" if r["doc"] else ""
+                out.append(f"- {r['kind']} {r['qualname']}  {r['file']}:{r['line_start']}{doc}")
+            out.append(_fmt_notes(notes))
+            return True, "\n".join(out)
+
+        outcome = query_peers(
+            self.config.peers,
+            "atlas_search",
+            {"query": query, "limit": limit},
+            self_id=self.repo_id,
+            visited=visited,
+            hops=hops,
+            timeout=self.peer_timeout,
+            local_resolver=self.local_peer_resolver,
+        )
+        if unavailable_out is not None and outcome.unavailable:
+            unavailable_out.extend(outcome.unavailable)
+        if outcome.hits or outcome.unavailable:
+            peer_text = format_peer_results(outcome)
+            return bool(outcome.hits), f"0 local symbol hits for '{query}'.\n\n{peer_text}"
+        return False, f"0 symbol hits for '{query}':\n"
+
+    def query_symbol(
+        self,
+        name: str,
+        *,
+        visited: set[str] | None = None,
+        hops: int = 0,
+        unavailable_out: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        with self.lock:
+            rows = self.store.symbol(name)
+            if rows:
+                out = []
+                for r in rows:
+                    out.append(f"{r['kind']} {r['qualname']}  {r['file']}:{r['line_start']}-{r['line_end']}")
+                    out.append(f"  {r['signature']}")
+                    if r["doc"]:
+                        out.append(f"  doc: {r['doc'][:300]}")
+                    ext = self.store.db.execute(
+                        "SELECT dst FROM edges WHERE src_symbol=? AND kind='extends'", (r["qualname"],)
+                    ).fetchall()
+                    if ext:
+                        out.append("  extends: " + ", ".join(e["dst"] for e in ext))
+                    calls = self.store.db.execute(
+                        "SELECT dst, COUNT(*) n FROM edges WHERE (src_symbol=? OR src_symbol LIKE ?)"
+                        " AND kind='call' GROUP BY dst ORDER BY n DESC LIMIT 15",
+                        (r["qualname"], r["qualname"] + ".%"),
+                    ).fetchall()
+                    if calls:
+                        out.append("  calls: " + ", ".join(c["dst"] for c in calls))
+                deps = self.store.dependents(name, 200)
+                out.append(f"Dependents: {len(deps)} sites (use atlas_dependents for the list)")
+                out.append(_fmt_notes(notes_about(self.notes, name.split(".")[-1])))
+                return True, "\n".join(out)
+
+        outcome = query_peers(
+            self.config.peers,
+            "atlas_symbol",
+            {"name": name},
+            self_id=self.repo_id,
+            visited=visited,
+            hops=hops,
+            timeout=self.peer_timeout,
+            local_resolver=self.local_peer_resolver,
+        )
+        if unavailable_out is not None and outcome.unavailable:
+            unavailable_out.extend(outcome.unavailable)
+        if outcome.hits or outcome.unavailable:
+            peer_text = format_peer_results(outcome)
+            return bool(outcome.hits), peer_text
+        return False, f"No definition named '{name}'. Try atlas_search."
+
+    def query_dependents(
+        self,
+        name: str,
+        limit: int = 30,
+        *,
+        visited: set[str] | None = None,
+        hops: int = 0,
+        unavailable_out: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        with self.lock:
+            rows = self.store.dependents(name, limit)
+        if rows:
+            out = [f"{len(rows)} dependents of '{name}':"]
+            for r in rows:
+                where = r["src_symbol"] or "(module level)"
+                out.append(f"- {r['kind']} from {where}  {r['src_file']}:{r['line']}")
+            return True, "\n".join(out)
+
+        outcome = query_peers(
+            self.config.peers,
+            "atlas_dependents",
+            {"name": name, "limit": limit},
+            self_id=self.repo_id,
+            visited=visited,
+            hops=hops,
+            timeout=self.peer_timeout,
+            local_resolver=self.local_peer_resolver,
+        )
+        if unavailable_out is not None and outcome.unavailable:
+            unavailable_out.extend(outcome.unavailable)
+        if outcome.hits or outcome.unavailable:
+            peer_text = format_peer_results(outcome)
+            return bool(outcome.hits), peer_text
+        return False, f"Nothing in the index references '{name}'."
+
+    def handle_peer_query(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        *,
+        visited: set[str] | None = None,
+        hops: int = 1,
+    ) -> PeerResult:
+        unavail: list[str] = []
+        if tool == "atlas_symbol":
+            name = str(args.get("name") or "").strip()
+            if not name:
+                return PeerResult(repo=self.repo_id, peer_url="", found=False, text="")
+            found, text = self.query_symbol(name, visited=visited, hops=hops, unavailable_out=unavail)
+            return PeerResult(repo=self.repo_id, peer_url="", found=found, text=text if found else "", unavailable=unavail)
+        if tool == "atlas_search":
+            query = str(args.get("query") or "").strip()
+            limit = int(args.get("limit") or 15)
+            if not query:
+                return PeerResult(repo=self.repo_id, peer_url="", found=False, text="")
+            found, text = self.query_search(query, limit=limit, visited=visited, hops=hops, unavailable_out=unavail)
+            return PeerResult(repo=self.repo_id, peer_url="", found=found, text=text if found else "", unavailable=unavail)
+        if tool == "atlas_dependents":
+            name = str(args.get("name") or "").strip()
+            limit = int(args.get("limit") or 30)
+            if not name:
+                return PeerResult(repo=self.repo_id, peer_url="", found=False, text="")
+            found, text = self.query_dependents(name, limit=limit, visited=visited, hops=hops, unavailable_out=unavail)
+            return PeerResult(repo=self.repo_id, peer_url="", found=found, text=text if found else "", unavailable=unavail)
+        return PeerResult(repo=self.repo_id, peer_url="", found=False, error=f"Unsupported peer tool: {tool}")
 
     def health(self) -> dict[str, Any]:
         with self.lock:
@@ -172,8 +390,20 @@ def build_server(
     tracker: RepoTracker | None = None,
     webhook_secret: str | None = None,
     overlay: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    endpoint_prefix: str = "",
+    peer_timeout: float = DEFAULT_PEER_TIMEOUT,
+    local_peer_resolver=None,
 ) -> MCPServer:
-    atlas = Atlas(repo, tracker=tracker, overlay=overlay)
+    atlas = Atlas(
+        repo,
+        tracker=tracker,
+        overlay=overlay,
+        state_dir=state_dir,
+        endpoint_prefix=endpoint_prefix,
+        peer_timeout=peer_timeout,
+        local_peer_resolver=local_peer_resolver,
+    )
     atlas.refresh()
     mcp = MCPServer("atlas", instructions=(
         "Atlas is a map of this codebase. Call atlas_overview first to learn the "
@@ -186,6 +416,62 @@ def build_server(
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(_request: Request) -> JSONResponse:
         return JSONResponse(atlas.health())
+
+    @mcp.custom_route("/manifest", methods=["GET"])
+    async def manifest(request: Request) -> JSONResponse:
+        base = str(request.base_url).rstrip("/")
+        if atlas.endpoint_prefix and base.endswith(atlas.endpoint_prefix):
+            base = base[: -len(atlas.endpoint_prefix)].rstrip("/")
+        return JSONResponse(atlas.manifest(base_url=base))
+
+    @mcp.custom_route("/peer/query", methods=["POST"])
+    async def peer_query(request: Request) -> JSONResponse:
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_PEER_QUERY_BYTES:
+                    return JSONResponse({"error": "Peer query payload too large"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"error": "Invalid Content-Length"}, status_code=400)
+
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_PEER_QUERY_BYTES:
+                return JSONResponse({"error": "Peer query payload too large"}, status_code=413)
+            chunks.append(chunk)
+        try:
+            payload = json.loads(b"".join(chunks).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return JSONResponse({"error": "Invalid JSON payload"}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "Peer query must be a JSON object"}, status_code=400)
+
+        tool = str(payload.get("tool") or "").strip()
+        if tool not in ALLOWED_PEER_TOOLS:
+            return JSONResponse({"error": f"Unsupported peer tool: {tool!r}"}, status_code=400)
+        args = payload.get("args")
+        if not isinstance(args, dict):
+            return JSONResponse({"error": "args must be a JSON object"}, status_code=400)
+        raw_visited = payload.get("visited") or []
+        visited = {str(v) for v in raw_visited if isinstance(v, str)} if isinstance(raw_visited, list) else set()
+        try:
+            hops = max(1, int(payload.get("hops") or 1))
+        except (TypeError, ValueError):
+            hops = 1
+
+        res = await anyio.to_thread.run_sync(
+            lambda: atlas.handle_peer_query(tool, args, visited=visited, hops=hops)
+        )
+        return JSONResponse(
+            {
+                "repo": res.repo,
+                "found": res.found,
+                "text": res.text,
+                "unavailable": res.unavailable,
+            }
+        )
 
     @mcp.custom_route("/webhook", methods=["POST"])
     async def webhook(request: Request) -> JSONResponse:
@@ -263,6 +549,8 @@ def build_server(
             out.append(f"Stale notes: {len(stale)}")
         if cfg.scopes:
             out.append("Scopes: " + ", ".join(cfg.scopes))
+        if cfg.peers:
+            out.append(f"Peers: {len(cfg.peers)}")
         out.extend(["", "Modules (by size):"])
         for m in mods:
             out.append(f"- {m['module']}: {m['files']} files, {m['loc']:,} loc, {m['symbols']} symbols")
@@ -273,58 +561,21 @@ def build_server(
     def atlas_search(query: str, limit: int = 15) -> str:
         """Search symbols (names, signatures, docstrings) and team notes.
         Use words from the issue or feature, e.g. 'session cookie expiry'."""
-        with atlas.lock:
-            rows = atlas.store.search(query, limit)
-        out = [f"{len(rows)} symbol hits for '{query}':"]
-        for r in rows:
-            doc = f" — {r['doc'][:100]}" if r["doc"] else ""
-            out.append(f"- {r['kind']} {r['qualname']}  {r['file']}:{r['line_start']}{doc}")
-        out.append(_fmt_notes(notes_about(atlas.notes, *query.split())))
-        return "\n".join(out)
+        _, text = atlas.query_search(query, limit=limit)
+        return text
 
     @mcp.tool()
     def atlas_symbol(name: str) -> str:
         """Where a symbol is defined, what it extends, what it calls, and how
         many places depend on it. Accepts short or dotted names."""
-        with atlas.lock:
-            rows = atlas.store.symbol(name)
-            if not rows:
-                return f"No definition named '{name}'. Try atlas_search."
-            out = []
-            for r in rows:
-                out.append(f"{r['kind']} {r['qualname']}  {r['file']}:{r['line_start']}-{r['line_end']}")
-                out.append(f"  {r['signature']}")
-                if r["doc"]:
-                    out.append(f"  doc: {r['doc'][:300]}")
-                ext = atlas.store.db.execute(
-                    "SELECT dst FROM edges WHERE src_symbol=? AND kind='extends'", (r["qualname"],)
-                ).fetchall()
-                if ext:
-                    out.append("  extends: " + ", ".join(e["dst"] for e in ext))
-                calls = atlas.store.db.execute(
-                    "SELECT dst, COUNT(*) n FROM edges WHERE (src_symbol=? OR src_symbol LIKE ?)"
-                    " AND kind='call' GROUP BY dst ORDER BY n DESC LIMIT 15",
-                    (r["qualname"], r["qualname"] + ".%")
-                ).fetchall()
-                if calls:
-                    out.append("  calls: " + ", ".join(c["dst"] for c in calls))
-            deps = atlas.store.dependents(name, 200)
-        out.append(f"Dependents: {len(deps)} sites (use atlas_dependents for the list)")
-        out.append(_fmt_notes(notes_about(atlas.notes, name.split('.')[-1])))
-        return "\n".join(out)
+        _, text = atlas.query_symbol(name)
+        return text
 
     @mcp.tool()
     def atlas_dependents(name: str, limit: int = 30) -> str:
         """Who calls, imports, or extends a symbol. Use before changing it."""
-        with atlas.lock:
-            rows = atlas.store.dependents(name, limit)
-        if not rows:
-            return f"Nothing in the index references '{name}'."
-        out = [f"{len(rows)} dependents of '{name}':"]
-        for r in rows:
-            where = r["src_symbol"] or "(module level)"
-            out.append(f"- {r['kind']} from {where}  {r['src_file']}:{r['line']}")
-        return "\n".join(out)
+        _, text = atlas.query_dependents(name, limit=limit)
+        return text
 
     @mcp.tool()
     def atlas_module(path: str) -> str:
@@ -380,7 +631,7 @@ def build_server(
         for a curator to fix. `kind` must be 'missing', 'wrong', or 'stale';
         `target` is a symbol, path, note, or skill; `detail` describes the gap."""
         rel, flag = write_flag(
-            atlas.repo,
+            atlas.state_dir,
             kind,
             target,
             detail,
@@ -399,9 +650,22 @@ def build_http_app(
     webhook_secret: str | None = None,
     host: str = "127.0.0.1",
     overlay: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    endpoint_prefix: str = "",
+    peer_timeout: float = DEFAULT_PEER_TIMEOUT,
+    local_peer_resolver=None,
 ) -> tuple[Any, Atlas]:
-    """Build the Starlette ASGI app exposing streamable HTTP MCP, /healthz, and /webhook."""
-    mcp = build_server(repo, tracker=tracker, webhook_secret=webhook_secret, overlay=overlay)
+    """Build the Starlette ASGI app exposing streamable HTTP MCP, /healthz, /manifest, /peer/query, and /webhook."""
+    mcp = build_server(
+        repo,
+        tracker=tracker,
+        webhook_secret=webhook_secret,
+        overlay=overlay,
+        state_dir=state_dir,
+        endpoint_prefix=endpoint_prefix,
+        peer_timeout=peer_timeout,
+        local_peer_resolver=local_peer_resolver,
+    )
     atlas: Atlas = mcp._atlas  # type: ignore[attr-defined]
     app = mcp.streamable_http_app(host=host)
     return app, atlas
@@ -417,10 +681,34 @@ def serve_http(
     workdir: str | None = None,
     webhook_secret: str | None = None,
     overlay: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    repos_config: Path | str | None = None,
 ) -> None:
     import uvicorn
 
     host, port = parse_listen_addr(listen)
+    if repos_config is not None:
+        from .hub import build_hub_app, load_hub_config
+
+        specs = load_hub_config(Path(repos_config))
+        app, mounted = build_hub_app(
+            specs,
+            host=host,
+            webhook_secret=webhook_secret,
+            state_root=Path(state_dir) if state_dir else None,
+        )
+        stop_events = [
+            m.tracker.start_polling(m.atlas, interval)
+            for m in mounted.values()
+            if m.tracker is not None
+        ]
+        try:
+            uvicorn.run(app, host=host, port=port)
+        finally:
+            for ev in stop_events:
+                ev.set()
+        return
+
     tracker: RepoTracker | None = None
     if track:
         wd = Path(workdir) if workdir else None
@@ -435,6 +723,7 @@ def serve_http(
         webhook_secret=webhook_secret,
         host=host,
         overlay=overlay,
+        state_dir=state_dir,
     )
     stop_event = tracker.start_polling(atlas, interval) if tracker is not None else None
     try:
@@ -454,23 +743,27 @@ def main(
     interval: float = 60.0,
     workdir: str | None = None,
     overlay: Path | str | None = None,
+    state_dir: Path | str | None = None,
+    repos_config: Path | str | None = None,
 ) -> None:
-    if http:
+    if http or repos_config is not None:
         serve_http(
             repo,
-            listen=http,
+            listen=http or ":8080",
             track=track,
             branch=branch,
             interval=interval,
             workdir=workdir,
             overlay=overlay,
+            state_dir=state_dir,
+            repos_config=repos_config,
         )
         return
 
     if track:
         tracker = RepoTracker(track, branch=branch, workdir=Path(workdir) if workdir else None)
         path = tracker.ensure_cloned()
-        mcp = build_server(path, tracker=tracker, overlay=overlay)
+        mcp = build_server(path, tracker=tracker, overlay=overlay, state_dir=state_dir)
         stop_event = tracker.start_polling(mcp._atlas, interval)  # type: ignore[attr-defined]
         try:
             mcp.run(transport=transport)
@@ -479,4 +772,4 @@ def main(
         return
 
     path = Path(repo or os.environ.get("ATLAS_REPO") or ".")
-    build_server(path, overlay=overlay).run(transport=transport)
+    build_server(path, overlay=overlay, state_dir=state_dir).run(transport=transport)
