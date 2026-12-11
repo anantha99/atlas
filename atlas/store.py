@@ -520,18 +520,21 @@ class Store:
         q_list = [q for q in qualnames if q]
         f_list = [f for f in files if f]
 
-        clauses = ["l.symbol_qualname = ?", "l.symbol_qualname LIKE ?"]
+        sym_clauses = ["l.symbol_qualname = ?", "l.symbol_qualname LIKE ?"]
         params: list[object] = [name, f"%.{short}"]
         if q_list:
             placeholders = ",".join("?" for _ in q_list)
-            clauses.append(f"l.symbol_qualname IN ({placeholders})")
+            sym_clauses.append(f"l.symbol_qualname IN ({placeholders})")
             params.extend(q_list)
-        if f_list:
-            placeholders = ",".join("?" for _ in f_list)
-            clauses.append(f"(l.symbol_qualname = '' AND l.file_path IN ({placeholders}))")
-            params.extend(f_list)
 
-        where = " OR ".join(clauses)
+        sym_where = " OR ".join(sym_clauses)
+        if f_list:
+            f_placeholders = ",".join("?" for _ in f_list)
+            where = f"l.file_path IN ({f_placeholders}) AND (({sym_where}) OR l.symbol_qualname = '')"
+            params = [*f_list, *params]
+        else:
+            where = sym_where
+
         params.append(limit)
         return self.db.execute(
             f"SELECT DISTINCT r.* FROM requirements r"

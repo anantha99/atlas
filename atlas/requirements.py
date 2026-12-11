@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import AtlasConfig, load_config
-from .indexer import EXTENSIONS, extract, git
+from .indexer import EXTENSIONS, IGNORE_DIRS, extract, git
 from .store import RequirementLink, RequirementPR, RequirementRecord, Store
 
 GITHUB_API_BASE = "https://api.github.com"
@@ -537,7 +537,7 @@ def _symbols_for_hunks(
     file_path: str,
     hunks: list[tuple[int, int]],
 ) -> list[str]:
-    if not hunks:
+    if not hunks or any(part in IGNORE_DIRS for part in Path(file_path).parts):
         return []
     # Extract symbols from the file at commit `sha` so later line shifts in HEAD
     # cannot cause commit hunk line ranges to match unrelated symbols.
