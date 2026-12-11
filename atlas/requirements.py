@@ -92,6 +92,38 @@ def parse_github_slug(remote_url: str) -> str | None:
     return None
 
 
+def _source_matches_slug(src: dict[str, Any], slug: str) -> bool:
+    """Return False if a GitHub timeline source explicitly belongs to another repository."""
+    target = slug.strip().lower()
+    repo_obj = src.get("repository")
+    if isinstance(repo_obj, dict) and repo_obj.get("full_name"):
+        return str(repo_obj["full_name"]).strip().lower() == target
+    repo_url = src.get("repository_url")
+    if isinstance(repo_url, str) and "/repos/" in repo_url:
+        _, _, tail = repo_url.partition("/repos/")
+        parts = [p for p in tail.strip("/").split("/") if p]
+        if len(parts) >= 2:
+            return f"{parts[0]}/{parts[1]}".lower() == target
+    pr_obj = src.get("pull_request")
+    if isinstance(pr_obj, dict):
+        pr_url = pr_obj.get("url") or pr_obj.get("html_url")
+        if isinstance(pr_url, str):
+            if "/repos/" in pr_url:
+                _, _, tail = pr_url.partition("/repos/")
+                parts = [p for p in tail.strip("/").split("/") if p]
+                if len(parts) >= 2:
+                    return f"{parts[0]}/{parts[1]}".lower() == target
+            parsed = parse_github_slug(pr_url)
+            if parsed:
+                return parsed.lower() == target
+    html_url = src.get("html_url")
+    if isinstance(html_url, str):
+        parsed = parse_github_slug(html_url)
+        if parsed:
+            return parsed.lower() == target
+    return True
+
+
 def _default_fetcher(url: str, headers: dict[str, str]) -> tuple[int, Any]:
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
@@ -247,13 +279,18 @@ class GitHubProvider(RequirementProvider):
                         commits.append(sha)
                 elif ev_type == "cross-referenced":
                     src = (ev.get("source") or {}).get("issue") or {}
-                    if isinstance(src, dict) and src.get("pull_request") and src.get("number"):
+                    if (
+                        isinstance(src, dict)
+                        and src.get("pull_request")
+                        and src.get("number")
+                        and _source_matches_slug(src, slug)
+                    ):
                         pr_num = str(src["number"])
                         if pr_num not in pr_numbers:
                             pr_numbers.append(pr_num)
                 elif ev_type == "connected":
                     src = ev.get("source") or ev.get("subject") or {}
-                    if isinstance(src, dict) and src.get("number"):
+                    if isinstance(src, dict) and src.get("number") and _source_matches_slug(src, slug):
                         pr_num = str(src["number"])
                         if pr_num not in pr_numbers:
                             pr_numbers.append(pr_num)
