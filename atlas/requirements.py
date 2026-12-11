@@ -348,7 +348,7 @@ class GitHubProvider(RequirementProvider):
             url=str(data.get("html_url") or ""),
         )
         files: list[str] = []
-        if state != "closed" and (state != "merged" or not _commit_exists(repo, merge_sha)):
+        if state != "closed" and not _commit_exists(repo, merge_sha):
             f_status, f_data = self._get(f"/repos/{slug}/pulls/{pr_number}/files?per_page=100")
             if f_status in (401, 403, 429) or f_status >= 500:
                 msg = f_data.get("message", str(f_data)) if isinstance(f_data, dict) else str(f_data)
@@ -615,7 +615,7 @@ def link_requirement(
     for pr in raw.prs:
         if pr.state == "closed":
             continue
-        resolved_git = _add_commit(pr.merge_commit, pr.pr_number) if pr.state == "merged" else False
+        resolved_git = _add_commit(pr.merge_commit, pr.pr_number)
         if not resolved_git:
             for fpath in raw.pr_files.get(pr.pr_number, []):
                 mod = resolve_module_for_path(fpath, scopes=cfg.scopes)
