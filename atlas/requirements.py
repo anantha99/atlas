@@ -286,7 +286,7 @@ class GitHubProvider(RequirementProvider):
             url=str(data.get("html_url") or ""),
         )
         files: list[str] = []
-        if not _commit_exists(repo, merge_sha):
+        if state != "closed" and (state != "merged" or not _commit_exists(repo, merge_sha)):
             f_status, f_data = self._get(f"/repos/{slug}/pulls/{pr_number}/files?per_page=100")
             if f_status == 200 and isinstance(f_data, list):
                 for item in f_data:
@@ -507,10 +507,11 @@ def _symbols_for_hunks(
 
 def _compute_status(state: str, prs: list[RequirementPR], links: list[RequirementLink]) -> str:
     has_merged_pr = any(pr.state == "merged" for pr in prs)
+    has_open_pr = any(pr.state == "open" for pr in prs)
     has_code_links = any(bool(lk.file_path) for lk in links)
     if state == "closed":
         return "implemented" if (has_merged_pr or has_code_links) else "unimplemented"
-    if prs or has_code_links:
+    if has_open_pr or has_merged_pr or has_code_links:
         return "in_progress"
     return "unimplemented"
 
@@ -542,9 +543,12 @@ def link_requirement(
                 links.append(RequirementLink(module=mod, file_path=fpath, symbol_qualname="", pr_number=pr_number))
         return True
 
-    # 1. Resolve each linked PR via its local merge commit, falling back to API PR file list
+    # 1. Resolve each active/merged PR via its local merge commit, falling back to API PR file list.
+    # Closed-unmerged (abandoned) PRs are skipped so they don't inflate status or link unmerged files.
     for pr in raw.prs:
-        resolved_git = _add_commit(pr.merge_commit, pr.pr_number)
+        if pr.state == "closed":
+            continue
+        resolved_git = _add_commit(pr.merge_commit, pr.pr_number) if pr.state == "merged" else False
         if not resolved_git:
             for fpath in raw.pr_files.get(pr.pr_number, []):
                 mod = resolve_module_for_path(fpath, scopes=cfg.scopes)
