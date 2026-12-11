@@ -414,6 +414,7 @@ def commit_changed_lines(repo: Path, sha: str) -> dict[str, list[tuple[int, int]
             ],
             capture_output=True,
             text=True,
+            errors="replace",
             check=True,
         ).stdout.splitlines()
         for p in names:
