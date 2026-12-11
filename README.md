@@ -44,6 +44,7 @@ atlas serve  --http :8080 --track https://github.com/org/repo.git --branch main
 atlas notes  check path/to/repo  # detect notes stale since verified_commit
 atlas flags  list --open       # inspect open knowledge-gap flags
 atlas curate path/to/repo --dry-run  # preview curator diff from flags/PRs/traces/stale notes
+atlas requirements sync path/to/repo # optional: link GitHub Issues -> modules, PRs, files, symbols
 ```
 
 See [`SPEC.md`](SPEC.md) for the v1 Codebase Memory Specification (2-layer

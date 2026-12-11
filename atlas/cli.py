@@ -8,11 +8,12 @@ import time
 from pathlib import Path
 
 from . import __version__
+from .config import resolve_state_dir
 from .curator import format_pr_body, run_curate
 from .flags import load_flags
 from .indexer import index_repo
 from .notes import detect_stale_notes, load_notes
-from .config import resolve_state_dir
+from .requirements import sync_requirements
 from .server import DB_REL, build_server, main as serve_main
 from .store import Store, open_store
 
@@ -196,6 +197,50 @@ def cmd_curate(args: argparse.Namespace) -> None:
         print(f"Pushed curator branch: {res.branch} ({len(res.proposal.edits)} update(s))")
 
 
+def cmd_requirements_sync(args: argparse.Namespace) -> None:
+    repo = Path(args.repo).resolve()
+    state_root = resolve_state_dir(args.state_dir) or repo
+    store = open_store(state_root, DB_REL)
+    if store.stats()["files"] == 0:
+        index_repo(repo, store, log=lambda *_: None)
+    t = time.time()
+    res = sync_requirements(
+        repo,
+        store,
+        provider_name=args.provider,
+        repo_slug=args.repo_slug,
+        state=args.state,
+        limit=args.limit,
+        overlay=args.overlay,
+    )
+    print(
+        f"Synced {res['synced']} requirement(s) from {res['provider']} "
+        f"({res['implemented']} implemented, {res['in_progress']} in_progress, "
+        f"{res['unimplemented']} unimplemented; "
+        f"{res['linked_files']} file(s), {res['linked_symbols']} symbol(s) linked) "
+        f"in {time.time() - t:.1f}s"
+    )
+    print(f"index: {store.path}")
+
+
+def cmd_requirements_list(args: argparse.Namespace) -> None:
+    repo = Path(args.repo).resolve()
+    state_root = resolve_state_dir(args.state_dir) or repo
+    store = open_store(state_root, DB_REL)
+    rows = store.list_requirements(status=args.status, limit=args.limit)
+    if not rows:
+        print("No requirements synced." if not args.status else f"No requirements with status '{args.status}'.")
+        return
+    for r in rows:
+        details = store.requirement_details(r["id"])
+        mods = f" [{', '.join(_sanitize_terminal(m) for m in details['modules'][:4])}]" if details["modules"] else ""
+        print(
+            f"[{_sanitize_terminal(r['status']):<13}] "
+            f"{_sanitize_terminal(r['provider'])}#{_sanitize_terminal(r['external_id'])} "
+            f"{_sanitize_terminal(r['title'])} ({_sanitize_terminal(r['state'])}){mods}"
+        )
+
+
 def _run_bench(bench_args: list[str]) -> None:
     try:
         from harness.runner import bench_main
@@ -276,6 +321,24 @@ def main(argv: list[str] | None = None) -> None:
     e.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
     e.add_argument("--state-dir", default=None, help="external state directory where runtime flags are stored")
     e.set_defaults(fn=cmd_curate)
+
+    r = sub.add_parser("requirements", help="sync and inspect requirements linked to code")
+    r_sub = r.add_subparsers(dest="req_cmd", required=True)
+    rs = r_sub.add_parser("sync", help="sync issues/requirements from a tracker into index.db")
+    rs.add_argument("repo", nargs="?", default=".")
+    rs.add_argument("--provider", default="github", help="requirements provider (default: github)")
+    rs.add_argument("--repo-slug", default=None, help="override tracker repo identifier (e.g. owner/repo)")
+    rs.add_argument("--state", default="all", choices=["all", "open", "closed"], help="issue state filter (default: all)")
+    rs.add_argument("--limit", type=int, default=100, help="max requirements to fetch (default: 100)")
+    rs.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    rs.add_argument("--state-dir", default=None, help="external state directory for index.db")
+    rs.set_defaults(fn=cmd_requirements_sync)
+    rl = r_sub.add_parser("list", help="list synced requirements")
+    rl.add_argument("repo", nargs="?", default=".")
+    rl.add_argument("--status", default=None, choices=["implemented", "in_progress", "unimplemented"])
+    rl.add_argument("--limit", type=int, default=50)
+    rl.add_argument("--state-dir", default=None, help="external state directory for index.db")
+    rl.set_defaults(fn=cmd_requirements_list)
 
     sub.add_parser("bench", help="run the 4-arm issue replay benchmark")
 

@@ -138,6 +138,7 @@ class Atlas:
             sha = self.store.get_meta("git_sha")
             remote = self.store.get_meta("git_remote")
             mods = [m["module"] for m in self.store.modules()[:50]]
+            req_count = self.store.requirement_count()
         cfg = self.config
         notes = self.notes
         stale = detect_stale_notes(self.repo, notes)
@@ -160,6 +161,7 @@ class Atlas:
             "scopes": cfg.scopes,
             "note_count": len(notes),
             "stale_count": len(stale),
+            "requirement_count": req_count,
             "overlay": self.overlay is not None,
             "peers": [sanitize_peer_url(p) for p in cfg.peers],
             "endpoint": endpoint,
@@ -234,6 +236,13 @@ class Atlas:
                         out.append("  calls: " + ", ".join(c["dst"] for c in calls))
                 deps = self.store.dependents(name, 200)
                 out.append(f"Dependents: {len(deps)} sites (use atlas_dependents for the list)")
+                linked_reqs = self.store.requirements_for_symbol(
+                    name,
+                    qualnames=[r["qualname"] for r in rows],
+                    files=[r["file"] for r in rows],
+                )
+                if linked_reqs:
+                    out.append(_fmt_linked_requirements(linked_reqs))
                 out.append(_fmt_notes(notes_about(self.notes, name.split(".")[-1])))
                 return True, "\n".join(out)
 
@@ -288,6 +297,56 @@ class Atlas:
             peer_text = format_peer_results(outcome)
             return bool(outcome.hits), peer_text
         return False, f"Nothing in the index references '{name}'."
+
+    def query_requirement(self, query: str, limit: int = 10) -> tuple[bool, str]:
+        with self.lock:
+            total = self.store.requirement_count()
+            if total == 0:
+                return (
+                    False,
+                    "No requirements synced for this repository. "
+                    "Run 'atlas requirements sync' to link issues to code.",
+                )
+            rows = self.store.search_requirements(query, limit=limit)
+            if not rows:
+                return False, f"No requirements matching '{query}'."
+            details = [self.store.requirement_details(r["id"]) for r in rows]
+
+        header = (
+            f"{len(details)} requirement(s) matching '{query}':"
+            if query.strip()
+            else f"{len(details)} requirement(s):"
+        )
+        out = [header]
+        for d in details:
+            req = d["requirement"]
+            labels = []
+            try:
+                labels = json.loads(req["labels"] or "[]")
+            except json.JSONDecodeError:
+                labels = []
+            label_str = f" [{', '.join(labels)}]" if labels else ""
+            out.append(
+                f"- [{req['status']}] {req['provider']}#{req['external_id']}: "
+                f"{req['title']} ({req['state']}){label_str}"
+            )
+            if req["url"]:
+                out.append(f"  url: {req['url']}")
+            if d["modules"]:
+                out.append("  modules: " + ", ".join(d["modules"][:10]))
+            if d["prs"]:
+                pr_str = ", ".join(
+                    f"#{p['pr_number']} ({p['state'] or 'linked'})" for p in d["prs"][:8]
+                )
+                out.append(f"  prs: {pr_str}")
+            if d["files"]:
+                out.append("  files: " + ", ".join(d["files"][:15]))
+            if d["symbols"]:
+                out.append("  symbols: " + ", ".join(d["symbols"][:15]))
+            body = " ".join((req["body"] or "").split())
+            if body:
+                out.append(f"  summary: {body[:240]}")
+        return True, "\n".join(out)
 
     def handle_peer_query(
         self,
@@ -350,6 +409,15 @@ def _client_name(ctx: Context | None) -> str | None:
             pass
     env_agent = os.environ.get("ATLAS_AGENT")
     return env_agent.strip() if env_agent and env_agent.strip() else None
+
+
+def _fmt_linked_requirements(reqs) -> str:
+    if not reqs:
+        return ""
+    out = ["", "Linked requirements:"]
+    for r in reqs:
+        out.append(f"- [{r['status']}] {r['provider']}#{r['external_id']}: {r['title']} ({r['state']})")
+    return "\n".join(out)
 
 
 def _fmt_notes(notes, stale_paths: set[str] | None = None) -> str:
@@ -534,6 +602,7 @@ def build_server(
             remote = atlas.store.get_meta("git_remote") or atlas.repo
             sha = (atlas.store.get_meta("git_sha") or "?")[:12]
             mods = atlas.store.modules()[:25]
+            req_stats = atlas.store.requirement_stats()
         notes = atlas.notes
         stale = detect_stale_notes(atlas.repo, notes)
         stale_paths = {st.note.path for st in stale}
@@ -551,9 +620,23 @@ def build_server(
             out.append("Scopes: " + ", ".join(cfg.scopes))
         if cfg.peers:
             out.append(f"Peers: {len(cfg.peers)}")
+        if req_stats["total"] > 0:
+            out.append(
+                f"Requirements: {req_stats['total']} "
+                f"({req_stats['implemented']} implemented, "
+                f"{req_stats['in_progress']} in_progress, "
+                f"{req_stats['unimplemented']} unimplemented)"
+            )
         out.extend(["", "Modules (by size):"])
         for m in mods:
             out.append(f"- {m['module']}: {m['files']} files, {m['loc']:,} loc, {m['symbols']} symbols")
+        if req_stats["total"] > 0 and req_stats["by_module"]:
+            out.extend(["", "Requirements by module:"])
+            for m in req_stats["by_module"][:10]:
+                out.append(
+                    f"- {m['module']}: {m['implemented']} implemented, "
+                    f"{m['in_progress']} in_progress, {m['unimplemented']} unimplemented"
+                )
         out.append(_fmt_notes(notes, stale_paths))
         return "\n".join(out)
 
@@ -595,11 +678,21 @@ def build_server(
             for f in files:
                 for i in atlas.store.file_imports(f["path"]):
                     imports[i] = imports.get(i, 0) + 1
+            mod_reqs = atlas.store.requirements_for_module(path)
         if imports:
             top_imp = sorted(imports.items(), key=lambda kv: -kv[1])[:15]
             out.append("Imports: " + ", ".join(k for k, _ in top_imp))
+        if mod_reqs:
+            out.append(_fmt_linked_requirements(mod_reqs))
         out.append(_fmt_notes(notes_about(atlas.notes, path)))
         return "\n".join(out)
+
+    @mcp.tool()
+    def atlas_requirement(query: str = "", limit: int = 10) -> str:
+        """Look up synced requirements/issues by ID, keywords, or module/file/symbol
+        to see implementation status, owning modules, linked PRs, files, and symbols."""
+        _, text = atlas.query_requirement(query, limit=limit)
+        return text
 
     @mcp.tool()
     def atlas_note(
