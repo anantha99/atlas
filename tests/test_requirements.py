@@ -521,3 +521,110 @@ def test_http_404_and_rate_limits_preserve_saved_requirements(tmp_path: Path) ->
         sync_requirements(repo, store, provider=GitHubProvider(token="t", fetcher=_recorded_fetcher(rate_limit_routes)))
     assert store.requirement_count() == 1
 
+
+def test_renamed_repo_keeps_same_repo_pr_links(tmp_path: Path) -> None:
+    repo, feature_sha = _init_fixture_repo(tmp_path)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None)
+
+    routes = {
+        "/repos/acme/demo/issues?state=all&per_page=100&page=1&sort=updated&direction=desc": (
+            200,
+            [
+                {
+                    "number": 50,
+                    "title": "Renamed repo issue",
+                    "state": "closed",
+                    "labels": [],
+                    "repository_url": "https://api.github.com/repos/acme-new/demo-renamed",
+                    "html_url": "https://github.com/acme-new/demo-renamed/issues/50",
+                }
+            ],
+        ),
+        "/repos/acme-new/demo-renamed/issues/50/timeline?per_page=100": (
+            200,
+            [
+                {
+                    "event": "cross-referenced",
+                    "source": {
+                        "issue": {
+                            "number": 51,
+                            "repository": {"full_name": "acme-new/demo-renamed"},
+                            "pull_request": {"url": "https://api.github.com/repos/acme-new/demo-renamed/pulls/51"},
+                        }
+                    },
+                }
+            ],
+        ),
+        "/repos/acme-new/demo-renamed/pulls/51": (
+            200,
+            {
+                "number": 51,
+                "title": "Renamed repo PR",
+                "state": "closed",
+                "merged": True,
+                "merge_commit_sha": feature_sha,
+            },
+        ),
+    }
+    summary = sync_requirements(repo, store, provider=GitHubProvider(token="t", fetcher=_recorded_fetcher(routes)))
+    assert summary["implemented"] == 1
+    assert summary["linked_symbols"] == 1
+
+
+def test_vendor_changes_do_not_link_unrelated_project_symbols(tmp_path: Path) -> None:
+    repo, _ = _init_fixture_repo(tmp_path)
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "lib.py").write_text("def verify_token(x):\n    return True\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Touch vendored copy")
+    vendor_sha = _git(repo, "rev-parse", "HEAD")
+
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None)
+
+    class _VendorProvider(RequirementProvider):
+        name = "vendor-test"
+
+        def fetch(self, repo, *, repo_slug=None, state="all", limit=100):
+            return [
+                RawRequirement(
+                    provider="vendor-test",
+                    external_id="99",
+                    title="Update vendored lib",
+                    state="closed",
+                    prs=[RequirementPR(pr_number="99", state="merged", merge_commit=vendor_sha)],
+                )
+            ]
+
+    sync_requirements(repo, store, provider=_VendorProvider())
+    server = build_server(repo)
+    sym = _call_tool(server, "atlas_symbol", {"name": "verify_token"})
+    assert "Linked requirements:" not in sym
+
+
+def test_open_pr_with_local_commit_keeps_symbol_precision(tmp_path: Path) -> None:
+    repo, feature_sha = _init_fixture_repo(tmp_path)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None)
+
+    class _OpenPRProvider(RequirementProvider):
+        name = "open-pr"
+
+        def fetch(self, repo, *, repo_slug=None, state="all", limit=100):
+            return [
+                RawRequirement(
+                    provider="open-pr",
+                    external_id="77",
+                    title="Open PR with local checkout",
+                    state="open",
+                    prs=[RequirementPR(pr_number="77", state="open", merge_commit=feature_sha)],
+                )
+            ]
+
+    sync_requirements(repo, store, provider=_OpenPRProvider())
+    server = build_server(repo)
+    assert "Linked requirements:" in _call_tool(server, "atlas_symbol", {"name": "verify_token"})
+    assert "Linked requirements:" not in _call_tool(server, "atlas_symbol", {"name": "untouched_helper"})
+
+
