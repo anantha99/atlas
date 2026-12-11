@@ -265,6 +265,11 @@ class GitHubProvider(RequirementProvider):
         pr_cache: dict[str, tuple[RequirementPR | None, list[str]]],
     ) -> tuple[list[RequirementPR], dict[str, list[str]], list[str]]:
         status, events = self._get(f"/repos/{slug}/issues/{issue_number}/timeline?per_page=100")
+        if status in (401, 403, 429) or status >= 500:
+            msg = events.get("message", str(events)) if isinstance(events, dict) else str(events)
+            raise RuntimeError(
+                f"GitHub API error ({status}) fetching timeline for {slug}#{issue_number}: {msg}"
+            )
         pr_numbers: list[str] = []
         commits: list[str] = []
 
@@ -309,6 +314,9 @@ class GitHubProvider(RequirementProvider):
 
     def _fetch_pr(self, repo: Path, slug: str, pr_number: str) -> tuple[RequirementPR | None, list[str]]:
         status, data = self._get(f"/repos/{slug}/pulls/{pr_number}")
+        if status in (401, 403, 429) or status >= 500:
+            msg = data.get("message", str(data)) if isinstance(data, dict) else str(data)
+            raise RuntimeError(f"GitHub API error ({status}) fetching PR {slug}#{pr_number}: {msg}")
         if status != 200 or not isinstance(data, dict):
             return None, []
         merged = bool(data.get("merged") or data.get("merged_at"))
@@ -325,6 +333,11 @@ class GitHubProvider(RequirementProvider):
         files: list[str] = []
         if state != "closed" and (state != "merged" or not _commit_exists(repo, merge_sha)):
             f_status, f_data = self._get(f"/repos/{slug}/pulls/{pr_number}/files?per_page=100")
+            if f_status in (401, 403, 429) or f_status >= 500:
+                msg = f_data.get("message", str(f_data)) if isinstance(f_data, dict) else str(f_data)
+                raise RuntimeError(
+                    f"GitHub API error ({f_status}) fetching files for PR {slug}#{pr_number}: {msg}"
+                )
             if f_status == 200 and isinstance(f_data, list):
                 for item in f_data:
                     if isinstance(item, dict) and item.get("filename"):
