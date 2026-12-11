@@ -346,3 +346,178 @@ def test_cli_requirements_list(tmp_path: Path, capsys: pytest.CaptureFixture[str
     cli_main(["requirements", "list", str(repo), "--state-dir", str(state_dir)])
     out = capsys.readouterr().out
     assert "No requirements synced." in out
+
+
+def test_symbol_linking_survives_later_line_shifts(tmp_path: Path) -> None:
+    repo, feature_sha = _init_fixture_repo(tmp_path)
+    # Later commit inserts a new function at the top of tokens.py, shifting verify_token down
+    (repo / "src" / "auth" / "tokens.py").write_text(
+        "def new_top_helper() -> int:\n"
+        "    x = 1\n"
+        "    y = 2\n"
+        "    return x + y\n\n"
+        "def verify_token(token: str, *, allow_expired: bool = False) -> bool:\n"
+        "    if not token:\n"
+        "        return False\n"
+        "    return allow_expired or token.startswith('valid_')\n\n"
+        "def untouched_helper() -> str:\n"
+        "    return 'ok'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Add new_top_helper at top of file")
+
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None)
+
+    class _ShiftProvider(RequirementProvider):
+        name = "shift"
+
+        def fetch(self, repo, *, repo_slug=None, state="all", limit=100):
+            return [
+                RawRequirement(
+                    provider="shift",
+                    external_id="10",
+                    title="Token expiry",
+                    state="closed",
+                    prs=[RequirementPR(pr_number="20", state="merged", merge_commit=feature_sha)],
+                )
+            ]
+
+    sync_requirements(repo, store, provider=_ShiftProvider())
+    rows = store.search_requirements("10")
+    details = store.requirement_details(rows[0]["id"])
+    assert "verify_token" in details["symbols"]
+    assert "new_top_helper" not in details["symbols"]
+
+
+def test_abandoned_prs_do_not_inflate_status_or_link_files(tmp_path: Path) -> None:
+    repo, _ = _init_fixture_repo(tmp_path)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None)
+
+    routes = {
+        "/repos/acme/demo/issues?state=all&per_page=100&page=1&sort=updated&direction=desc": (
+            200,
+            [
+                {"number": 30, "title": "Closed wontfix issue", "state": "closed", "labels": []},
+                {"number": 31, "title": "Open issue with abandoned PR", "state": "open", "labels": []},
+            ],
+        ),
+        "/repos/acme/demo/issues/30/timeline?per_page=100": (
+            200,
+            [
+                {
+                    "event": "cross-referenced",
+                    "source": {"issue": {"number": 300, "pull_request": {"url": "https://api.github.com/repos/acme/demo/pulls/300"}}},
+                }
+            ],
+        ),
+        "/repos/acme/demo/issues/31/timeline?per_page=100": (
+            200,
+            [
+                {
+                    "event": "cross-referenced",
+                    "source": {"issue": {"number": 300, "pull_request": {"url": "https://api.github.com/repos/acme/demo/pulls/300"}}},
+                }
+            ],
+        ),
+        "/repos/acme/demo/pulls/300": (
+            200,
+            {
+                "number": 300,
+                "title": "Abandoned attempt",
+                "state": "closed",
+                "merged": False,
+                "merge_commit_sha": "",
+                "html_url": "https://github.com/acme/demo/pull/300",
+            },
+        ),
+    }
+    provider = GitHubProvider(token="test", fetcher=_recorded_fetcher(routes))
+    summary = sync_requirements(repo, store, provider=provider)
+    assert summary["implemented"] == 0
+    assert summary["in_progress"] == 0
+    assert summary["unimplemented"] == 2
+    assert summary["linked_files"] == 0
+
+
+def test_cross_repo_timeline_references_are_ignored(tmp_path: Path) -> None:
+    repo, _ = _init_fixture_repo(tmp_path)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None)
+
+    routes = {
+        "/repos/acme/demo/issues?state=all&per_page=100&page=1&sort=updated&direction=desc": (
+            200,
+            [{"number": 40, "title": "External mention", "state": "open", "labels": []}],
+        ),
+        "/repos/acme/demo/issues/40/timeline?per_page=100": (
+            200,
+            [
+                {
+                    "event": "cross-referenced",
+                    "source": {
+                        "issue": {
+                            "number": 99,
+                            "repository": {"full_name": "other-org/other-repo"},
+                            "pull_request": {"url": "https://api.github.com/repos/other-org/other-repo/pulls/99"},
+                        }
+                    },
+                }
+            ],
+        ),
+        # If cross-repo filtering failed, this unrelated PR #99 in acme/demo would be linked!
+        "/repos/acme/demo/pulls/99": (
+            200,
+            {"number": 99, "title": "Unrelated PR", "state": "open", "merged": False},
+        ),
+    }
+    provider = GitHubProvider(token="test", fetcher=_recorded_fetcher(routes))
+    summary = sync_requirements(repo, store, provider=provider)
+    assert summary["in_progress"] == 0
+    assert summary["unimplemented"] == 1
+
+
+def test_http_404_and_rate_limits_preserve_saved_requirements(tmp_path: Path) -> None:
+    repo, feature_sha = _init_fixture_repo(tmp_path)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None)
+
+    # Seed one saved github requirement
+    good_routes = {
+        "/repos/acme/demo/issues?state=all&per_page=100&page=1&sort=updated&direction=desc": (
+            200,
+            [{"number": 10, "title": "Saved issue", "state": "closed", "labels": []}],
+        ),
+        "/repos/acme/demo/issues/10/timeline?per_page=100": (200, []),
+    }
+    sync_requirements(repo, store, provider=GitHubProvider(token="t", fetcher=_recorded_fetcher(good_routes)))
+    assert store.requirement_count() == 1
+
+    # 404 on private/inaccessible repo must raise and preserve existing rows
+    not_found_routes = {
+        "/repos/acme/demo/issues?state=all&per_page=100&page=1&sort=updated&direction=desc": (
+            404,
+            {"message": "Not Found"},
+        ),
+    }
+    with pytest.raises(RuntimeError, match="404"):
+        sync_requirements(repo, store, provider=GitHubProvider(token="t", fetcher=_recorded_fetcher(not_found_routes)))
+    assert store.requirement_count() == 1
+
+    # 403 rate limit on timeline must raise and preserve existing rows
+    rate_limit_routes = {
+        "/repos/acme/demo/issues?state=all&per_page=100&page=1&sort=updated&direction=desc": (
+            200,
+            [{"number": 10, "title": "Saved issue", "state": "closed", "labels": []}],
+        ),
+        "/repos/acme/demo/issues/10/timeline?per_page=100": (
+            403,
+            {"message": "API rate limit exceeded"},
+        ),
+    }
+    with pytest.raises(RuntimeError, match="403"):
+        sync_requirements(repo, store, provider=GitHubProvider(token="t", fetcher=_recorded_fetcher(rate_limit_routes)))
+    assert store.requirement_count() == 1
+
