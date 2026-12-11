@@ -408,7 +408,10 @@ def commit_changed_lines(repo: Path, sha: str) -> dict[str, list[tuple[int, int]
     # First collect all changed file paths (including deletions/renames)
     try:
         names = subprocess.run(
-            ["git", "-C", str(repo), "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", sha],
+            [
+                "git", "-C", str(repo), "-c", "core.quotepath=false",
+                "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", sha,
+            ],
             capture_output=True,
             text=True,
             check=True,
@@ -423,7 +426,10 @@ def commit_changed_lines(repo: Path, sha: str) -> dict[str, list[tuple[int, int]
     # Then parse zero-context unified diff hunks for exact line ranges
     try:
         diff_text = subprocess.run(
-            ["git", "-C", str(repo), "show", "--unified=0", "--no-color", "-m", "--first-parent", "--format=", sha],
+            [
+                "git", "-C", str(repo), "-c", "core.quotepath=false",
+                "show", "--unified=0", "--no-color", "-m", "--first-parent", "--format=", sha,
+            ],
             capture_output=True,
             text=True,
             errors="replace",
