@@ -110,7 +110,8 @@ def test_model_cannot_write_policy(tmp_path):
         curator.apply_proposal(tmp_path, proposal)
 
 
-def test_discovery_from_sibling_files_and_merged_reviews(tmp_path, monkeypatch):
+@pytest.mark.parametrize("alternative", ["import requests", "import os, requests as r", "from requests import get"])
+def test_discovery_from_sibling_files_and_merged_reviews(tmp_path, monkeypatch, alternative):
     pkg = tmp_path / "src"
     pkg.mkdir()
     for i in range(3):
@@ -133,7 +134,7 @@ def test_discovery_from_sibling_files_and_merged_reviews(tmp_path, monkeypatch):
     assert review.sources == ("pr:#2", "review:10") and review.rationale == "timeouts"
     assert code.scope == "src" and code.prefer == "httpx" and len(code.sources) == 3
     assert all(r.status == "proposed" for r in candidates)
-    (pkg / "other.py").write_text("import requests\n")
+    (pkg / "other.py").write_text(alternative + "\n")
     result = curator.run_curate(tmp_path, dry_run=True, use_stub=True)
     assert GUARDRAILS_DIR not in result.diff
 

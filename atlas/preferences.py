@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from collections import defaultdict
@@ -53,6 +54,19 @@ IMPORT_PAIRS = {
 }
 
 
+def _import_targets(path: Path) -> Iterator[str]:
+    source = path.read_bytes()
+    if path.suffix == ".py":
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                yield from (alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                yield node.module
+    else:
+        _, edges = extract(EXTENSIONS[path.suffix], source)
+        yield from (edge.dst for edge in edges if edge.kind == "import")
+
+
 def from_code(repo: Path) -> Iterator[Guardrail]:
     """Only suggest a convention seen in at least three distinct sibling files."""
     imports = defaultdict(set)
@@ -62,15 +76,13 @@ def from_code(repo: Path) -> Iterator[Guardrail]:
         try:
             if not path.is_file() or path.resolve() != path or path.stat().st_size > 256_000:
                 continue
-            _, edges = extract(EXTENSIONS[path.suffix], path.read_bytes())
+            targets = set(_import_targets(path))
         except Exception:  # a missing language grammar should not block other proposals
             continue
-        for edge in edges:
-            if edge.kind != "import":
-                continue
+        for target in targets:
             for pair in IMPORT_PAIRS[path.suffix]:
                 for option in pair:
-                    if edge.dst == option or edge.dst.startswith((option + ".", option + " as ")):
+                    if target == option or target.startswith(option + "."):
                         imports[(str(Path(rel).parent), pair, option)].add(rel)
     for (directory, pair, option), files in sorted(imports.items()):
         other = pair[1] if option == pair[0] else pair[0]
