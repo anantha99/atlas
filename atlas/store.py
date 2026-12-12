@@ -741,9 +741,9 @@ class Store:
         p = prefix.rstrip("/")
         return self.db.execute(
             "SELECT test_file, MAX(score) score, COUNT(DISTINCT target_file) covered"
-            " FROM test_links WHERE target_file=? OR target_file LIKE ?"
+            " FROM test_links WHERE target_file=? OR instr(target_file, ?)=1"
             " GROUP BY test_file ORDER BY covered DESC, score DESC, test_file LIMIT ?",
-            (p, f"{p}/%", limit),
+            (p, f"{p}/", limit),
         ).fetchall()
 
     # --- evolution (churn & co-change) ------------------------------------
@@ -801,16 +801,16 @@ class Store:
 
     def cochange_neighbors_for_module(self, prefix: str, limit: int = 6) -> list[sqlite3.Row]:
         p = prefix.rstrip("/")
-        like = f"{p}/%"
+        prefix = f"{p}/"
         return self.db.execute(
             "SELECT partner, SUM(shared_commits) shared_commits, MAX(confidence) confidence"
             " FROM ("
             "   SELECT file_b AS partner, shared_commits, confidence FROM cochange"
-            "     WHERE (file_a=? OR file_a LIKE ?) AND NOT (file_b=? OR file_b LIKE ?)"
+            "     WHERE (file_a=? OR instr(file_a,?)=1) AND NOT (file_b=? OR instr(file_b,?)=1)"
             "   UNION ALL"
             "   SELECT file_a AS partner, shared_commits, confidence FROM cochange"
-            "     WHERE (file_b=? OR file_b LIKE ?) AND NOT (file_a=? OR file_a LIKE ?)"
+            "     WHERE (file_b=? OR instr(file_b,?)=1) AND NOT (file_a=? OR instr(file_a,?)=1)"
             " )"
             " GROUP BY partner ORDER BY shared_commits DESC, confidence DESC, partner LIMIT ?",
-            (p, like, p, like, p, like, p, like, limit),
+            (p, prefix, p, prefix, p, prefix, p, prefix, limit),
         ).fetchall()
