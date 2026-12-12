@@ -435,3 +435,9 @@ def test_scip_custom_path_preserved_and_java_constructor(tmp_path: Path):
     ok, deps = atlas.query_dependents("Widget.Widget")
     assert ok and "(SCIP-exact)" in deps
     assert "Main.java" in deps
+
+    # Unstaged deletion of a caller file must drop its SCIP edges even if git still tracks it
+    (repo / "Main.java").unlink()
+    atlas.refresh()
+    _, deps_after_del = atlas.query_dependents("Widget.Widget")
+    assert "(SCIP-exact)" not in deps_after_del or "Main.java" not in deps_after_del

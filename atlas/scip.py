@@ -416,13 +416,15 @@ def ingest_scip(repo: Path, store: Store, scip_path: Path) -> dict[str, int | st
             prev_file_hashes = {}
 
     if prev_hash == scip_hash and prev_file_hashes:
-        # Same SCIP artifact as last ingest: skip any file whose content changed since then.
+        # Same SCIP artifact as last ingest: skip any file deleted or modified since then.
         indexed_files = {
-            fpath for fpath, fhash in current_hashes.items() if prev_file_hashes.get(fpath) == fhash
+            fpath
+            for fpath, fhash in current_hashes.items()
+            if prev_file_hashes.get(fpath) == fhash and (repo / fpath).is_file()
         }
     else:
-        # Newly generated or restored SCIP artifact: trust it for current checkout regardless of mtime.
-        indexed_files = set(current_hashes.keys())
+        # Newly generated or restored SCIP artifact: trust it for existing checkout files regardless of mtime.
+        indexed_files = {fpath for fpath in current_hashes.keys() if (repo / fpath).is_file()}
     syms_by_file: dict[str, list[tuple[int, int, str]]] = {}
     for fpath in indexed_files:
         rows = store.file_symbols(fpath)
