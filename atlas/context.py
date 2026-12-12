@@ -47,10 +47,16 @@ def _resolve(repo: Path, store: Store, target: str, scopes: list[str]):
                 root = roots.pop()
                 return root, None, not store.db.execute("SELECT 1 FROM files WHERE path=?", (root,)).fetchone()
         name = path
-    rows = store.db.execute(
-        "SELECT * FROM symbols WHERE (name=? OR qualname=?) AND (?='' OR file=?)"
-        " ORDER BY file,line_start LIMIT 6", (name, name, sep, path)
-    ).fetchall()
+    if sep:
+        rows = store.db.execute(
+            "SELECT * FROM symbols WHERE file=? AND qualname=? ORDER BY line_start LIMIT 6",
+            (Path(path).as_posix(), name),
+        ).fetchall()
+    else:
+        rows = store.db.execute(
+            "SELECT * FROM symbols WHERE name=? OR qualname=? ORDER BY file,line_start LIMIT 6",
+            (name, name),
+        ).fetchall()
     if not rows:
         raise ValueError(f"No indexed target '{target}'. Try atlas_search or an indexed parent directory.")
     if len(rows) > 1:

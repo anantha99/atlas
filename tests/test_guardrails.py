@@ -199,3 +199,11 @@ def test_context_for_non_code_files(tmp_path):
     server = build_server(tmp_path)
     assert "[MUST] client" in call(server, "atlas_context", target="./README.md")
     assert "repository-relative" in call(server, "atlas_context", target="../outside.md")
+
+
+def test_context_qualified_function_and_method(tmp_path):
+    (tmp_path / "mod.py").write_text("def run(): pass\nclass A:\n    def run(self): pass\n")
+    server = build_server(tmp_path)
+    assert "Ambiguous" in call(server, "atlas_context", target="run")
+    assert "Target: run mod.py:1" in call(server, "atlas_context", target="mod.py::run")
+    assert "Target: A.run mod.py:3" in call(server, "atlas_context", target="mod.py::A.run")
