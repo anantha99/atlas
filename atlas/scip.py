@@ -359,15 +359,25 @@ def _resolve_def_qualname(
     scip_sym: str,
     display_name: str = "",
 ) -> str:
-    # Prefer exact line_start match in tree-sitter symbols
+    fallback = display_name or parse_scip_symbol_name(scip_sym)
+    short = fallback.split(".")[-1] if fallback else ""
+
+    # Prefer exact line_start match whose symbol name agrees with the SCIP descriptor
     for ls, _le, qual in file_syms:
-        if ls == line:
+        if ls == line and (not short or qual.split(".")[-1] == short):
             return qual
-    # Next prefer narrowest enclosing symbol
-    enc = _enclosing_symbol(file_syms, line)
-    if enc:
-        return enc
-    return display_name or parse_scip_symbol_name(scip_sym)
+    # Handle decorated definitions where tree-sitter line_start is on the decorator
+    if short:
+        best: tuple[int, str] | None = None
+        for ls, le, qual in file_syms:
+            if ls <= line <= le and qual.split(".")[-1] == short:
+                span = le - ls
+                if best is None or span < best[0]:
+                    best = (span, qual)
+        if best is not None:
+            return best[1]
+    # Do NOT fall back to an unrelated enclosing class/function (e.g. for fields/locals)
+    return fallback
 
 
 def ingest_scip(repo: Path, store: Store, scip_path: Path) -> dict[str, int | str]:
