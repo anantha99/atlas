@@ -363,16 +363,27 @@ def _resolve_def_qualname(
 ) -> str:
     fallback = display_name or parse_scip_symbol_name(scip_sym)
     short = fallback.split(".")[-1] if fallback else ""
+    is_ctor = short in ("<init>", "constructor")
+
+    def _matches(qual: str) -> bool:
+        if not short:
+            return True
+        parts = qual.split(".")
+        if parts[-1] == short:
+            return True
+        if is_ctor and len(parts) >= 2 and parts[-1] == parts[-2]:
+            return True
+        return False
 
     # Prefer exact line_start match whose symbol name agrees with the SCIP descriptor
     for ls, _le, qual in file_syms:
-        if ls == line and (not short or qual.split(".")[-1] == short):
+        if ls == line and _matches(qual):
             return qual
-    # Handle decorated definitions where tree-sitter line_start is on the decorator
+    # Handle decorated/annotated definitions where tree-sitter line_start is on the decorator
     if short:
         best: tuple[int, str] | None = None
         for ls, le, qual in file_syms:
-            if ls <= line <= le and qual.split(".")[-1] == short:
+            if ls <= line <= le and _matches(qual):
                 span = le - ls
                 if best is None or span < best[0]:
                     best = (span, qual)
