@@ -41,7 +41,10 @@ CREATE TABLE IF NOT EXISTS edges (
     src_symbol TEXT,
     dst TEXT NOT NULL,
     kind TEXT NOT NULL,
-    line INTEGER
+    line INTEGER,
+    source TEXT NOT NULL DEFAULT 'treesitter',
+    dst_file TEXT NOT NULL DEFAULT '',
+    dst_symbol TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
 CREATE INDEX IF NOT EXISTS edges_src ON edges(src_file);
@@ -111,6 +114,31 @@ CREATE TRIGGER IF NOT EXISTS requirements_au AFTER UPDATE ON requirements BEGIN
     INSERT INTO requirements_fts(rowid, external_id, title, body, labels)
     VALUES (new.id, new.external_id, new.title, new.body, new.labels);
 END;
+CREATE TABLE IF NOT EXISTS test_links (
+    test_file TEXT NOT NULL,
+    target_file TEXT NOT NULL,
+    target_symbol TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    score REAL NOT NULL DEFAULT 1.0,
+    PRIMARY KEY (test_file, target_file, target_symbol)
+);
+CREATE INDEX IF NOT EXISTS test_links_target ON test_links(target_file);
+CREATE INDEX IF NOT EXISTS test_links_symbol ON test_links(target_symbol);
+CREATE TABLE IF NOT EXISTS file_churn (
+    path TEXT PRIMARY KEY,
+    commits INTEGER NOT NULL DEFAULT 0,
+    last_commit TEXT NOT NULL DEFAULT '',
+    last_date TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS cochange (
+    file_a TEXT NOT NULL,
+    file_b TEXT NOT NULL,
+    shared_commits INTEGER NOT NULL,
+    confidence REAL NOT NULL,
+    PRIMARY KEY (file_a, file_b)
+);
+CREATE INDEX IF NOT EXISTS cochange_a ON cochange(file_a);
+CREATE INDEX IF NOT EXISTS cochange_b ON cochange(file_b);
 """
 
 
@@ -129,8 +157,36 @@ class Symbol:
 class Edge:
     src_symbol: str | None
     dst: str
-    kind: str  # "import" | "call" | "extends"
+    kind: str  # "import" | "call" | "extends" | "ref"
     line: int
+    source: str = "treesitter"  # "treesitter" | "scip"
+    dst_file: str = ""
+    dst_symbol: str = ""
+
+
+@dataclass
+class TestLink:
+    test_file: str
+    target_file: str
+    target_symbol: str = ""
+    reason: str = ""
+    score: float = 1.0
+
+
+@dataclass
+class FileChurn:
+    path: str
+    commits: int
+    last_commit: str = ""
+    last_date: str = ""
+
+
+@dataclass
+class CoChange:
+    file_a: str
+    file_b: str
+    shared_commits: int
+    confidence: float
 
 
 @dataclass
@@ -211,6 +267,18 @@ class Store:
             self.db.execute("PRAGMA foreign_keys = ON")
             self.db.execute("PRAGMA journal_mode = DELETE")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(edges)")}
+        if "source" not in cols:
+            self.db.execute("ALTER TABLE edges ADD COLUMN source TEXT NOT NULL DEFAULT 'treesitter'")
+        if "dst_file" not in cols:
+            self.db.execute("ALTER TABLE edges ADD COLUMN dst_file TEXT NOT NULL DEFAULT ''")
+        if "dst_symbol" not in cols:
+            self.db.execute("ALTER TABLE edges ADD COLUMN dst_symbol TEXT NOT NULL DEFAULT ''")
+        self.db.execute("CREATE INDEX IF NOT EXISTS edges_dst_exact ON edges(dst_file, dst_symbol)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS edges_source ON edges(source)")
 
     # --- meta -------------------------------------------------------------
     def get_meta(self, key: str) -> str | None:
@@ -242,9 +310,37 @@ class Store:
             ],
         )
         self.db.executemany(
-            "INSERT INTO edges(src_file, src_symbol, dst, kind, line) VALUES (?,?,?,?,?)",
-            [(rec.path, e.src_symbol, e.dst, e.kind, e.line) for e in rec.edges],
+            "INSERT INTO edges(src_file, src_symbol, dst, kind, line, source, dst_file, dst_symbol)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            [
+                (rec.path, e.src_symbol, e.dst, e.kind, e.line, e.source, e.dst_file, e.dst_symbol)
+                for e in rec.edges
+            ],
         )
+
+    def replace_scip_edges(self, edges_by_file: dict[str, list[Edge]]) -> int:
+        """Replace compiler-exact SCIP edges without deleting tree-sitter fallback edges."""
+        self.db.execute("DELETE FROM edges WHERE source='scip'")
+        total = 0
+        for src_file, edges in edges_by_file.items():
+            if not edges:
+                continue
+            self.db.executemany(
+                "INSERT INTO edges(src_file, src_symbol, dst, kind, line, source, dst_file, dst_symbol)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                [
+                    (src_file, e.src_symbol, e.dst, e.kind, e.line, "scip", e.dst_file, e.dst_symbol)
+                    for e in edges
+                ],
+            )
+            total += len(edges)
+        return total
+
+    def edge_sources(self) -> dict[str, int]:
+        return {
+            r["source"]: r["c"]
+            for r in self.db.execute("SELECT source, COUNT(*) c FROM edges GROUP BY source")
+        }
 
     def commit(self) -> None:
         self.db.commit()
@@ -300,11 +396,46 @@ class Store:
             (name, name, f"%.{name}", name, limit),
         ).fetchall()
 
-    def dependents(self, name: str, limit: int = 50) -> list[sqlite3.Row]:
+    def dependents(
+        self,
+        name: str,
+        limit: int = 50,
+        *,
+        target_files: Iterable[str] = (),
+        target_qualnames: Iterable[str] = (),
+    ) -> list[sqlite3.Row]:
         short = name.split(".")[-1]
+        t_files = [f for f in target_files if f]
+        t_quals = [q for q in target_qualnames if q]
+
+        # Prefer compiler-exact SCIP edges when present for this symbol.
+        scip_params: list[object] = []
+        if t_quals:
+            ph = ",".join("?" for _ in t_quals)
+            scip_clauses = [f"dst_symbol IN ({ph})"]
+            scip_params.extend(t_quals)
+        else:
+            scip_clauses = ["dst_symbol = ?", "dst_symbol LIKE ?"]
+            scip_params.extend([name, f"%.{name}"])
+        scip_where = f"source='scip' AND ({' OR '.join(scip_clauses)})"
+        if t_files:
+            fph = ",".join("?" for _ in t_files)
+            scip_where += f" AND dst_file IN ({fph})"
+            scip_params.extend(t_files)
+        scip_params.append(limit)
+        scip_rows = self.db.execute(
+            f"SELECT src_file, src_symbol, kind, line, source, COUNT(*) n FROM edges"
+            f" WHERE {scip_where} GROUP BY src_file, src_symbol, kind"
+            f" ORDER BY n DESC LIMIT ?",
+            scip_params,
+        ).fetchall()
+        if scip_rows:
+            return scip_rows
+
         return self.db.execute(
-            "SELECT src_file, src_symbol, kind, line, COUNT(*) n FROM edges"
-            " WHERE dst=? OR dst LIKE ? GROUP BY src_file, src_symbol, kind"
+            "SELECT src_file, src_symbol, kind, line, source, COUNT(*) n FROM edges"
+            " WHERE source='treesitter' AND (dst=? OR dst LIKE ?)"
+            " GROUP BY src_file, src_symbol, kind"
             " ORDER BY n DESC LIMIT ?",
             (short, f"%.{short}", limit),
         ).fetchall()
@@ -552,4 +683,134 @@ class Store:
             " WHERE l.module = ? OR l.module LIKE ? OR l.file_path LIKE ?"
             " ORDER BY (r.status='implemented') DESC, r.updated_at DESC LIMIT ?",
             (prefix, f"{prefix}/%", f"{prefix}%", limit),
+        ).fetchall()
+
+    # --- execution & proof (test links) -----------------------------------
+    def replace_test_links(self, links: Iterable[TestLink]) -> int:
+        self.db.execute("DELETE FROM test_links")
+        rows = [
+            (lk.test_file, lk.target_file, lk.target_symbol, lk.reason, lk.score)
+            for lk in links
+        ]
+        if rows:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO test_links"
+                " (test_file, target_file, target_symbol, reason, score)"
+                " VALUES (?,?,?,?,?)",
+                rows,
+            )
+        return len(rows)
+
+    def tests_for_file(self, path: str, limit: int = 8) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT test_file, MAX(score) score, GROUP_CONCAT(DISTINCT reason) reasons"
+            " FROM test_links WHERE target_file=?"
+            " GROUP BY test_file ORDER BY score DESC, test_file LIMIT ?",
+            (path, limit),
+        ).fetchall()
+
+    def tests_for_symbol(
+        self,
+        qualnames: Iterable[str] = (),
+        files: Iterable[str] = (),
+        limit: int = 8,
+    ) -> list[sqlite3.Row]:
+        q_list = [q for q in qualnames if q]
+        f_list = [f for f in files if f]
+        if not q_list and not f_list:
+            return []
+        clauses: list[str] = []
+        params: list[object] = []
+        if q_list:
+            qph = ",".join("?" for _ in q_list)
+            clauses.append(f"target_symbol IN ({qph})")
+            params.extend(q_list)
+        if f_list:
+            fph = ",".join("?" for _ in f_list)
+            clauses.append(f"target_file IN ({fph})")
+            params.extend(f_list)
+        params.append(limit)
+        return self.db.execute(
+            f"SELECT test_file, MAX(score) score, GROUP_CONCAT(DISTINCT reason) reasons"
+            f" FROM test_links WHERE {' OR '.join(clauses)}"
+            f" GROUP BY test_file ORDER BY score DESC, test_file LIMIT ?",
+            params,
+        ).fetchall()
+
+    def tests_for_module(self, prefix: str, limit: int = 8) -> list[sqlite3.Row]:
+        p = prefix.rstrip("/")
+        return self.db.execute(
+            "SELECT test_file, MAX(score) score, COUNT(DISTINCT target_file) covered"
+            " FROM test_links WHERE target_file=? OR target_file LIKE ?"
+            " GROUP BY test_file ORDER BY covered DESC, score DESC, test_file LIMIT ?",
+            (p, f"{p}/%", limit),
+        ).fetchall()
+
+    # --- evolution (churn & co-change) ------------------------------------
+    def replace_evolution(
+        self,
+        churn: Iterable[FileChurn],
+        pairs: Iterable[CoChange],
+    ) -> tuple[int, int]:
+        self.db.execute("DELETE FROM file_churn")
+        self.db.execute("DELETE FROM cochange")
+        churn_rows = [(c.path, c.commits, c.last_commit, c.last_date) for c in churn]
+        pair_rows = [(p.file_a, p.file_b, p.shared_commits, p.confidence) for p in pairs]
+        if churn_rows:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO file_churn(path, commits, last_commit, last_date)"
+                " VALUES (?,?,?,?)",
+                churn_rows,
+            )
+        if pair_rows:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO cochange(file_a, file_b, shared_commits, confidence)"
+                " VALUES (?,?,?,?)",
+                pair_rows,
+            )
+        return len(churn_rows), len(pair_rows)
+
+    def churn_for_file(self, path: str) -> sqlite3.Row | None:
+        return self.db.execute(
+            "SELECT path, commits, last_commit, last_date FROM file_churn WHERE path=?",
+            (path,),
+        ).fetchone()
+
+    def hot_files(self, prefix: str = "", limit: int = 8) -> list[sqlite3.Row]:
+        p = prefix.strip().rstrip("/")
+        if p:
+            return self.db.execute(
+                "SELECT path, commits, last_commit, last_date FROM file_churn"
+                " WHERE path=? OR path LIKE ? ORDER BY commits DESC, path LIMIT ?",
+                (p, f"{p}/%", limit),
+            ).fetchall()
+        return self.db.execute(
+            "SELECT path, commits, last_commit, last_date FROM file_churn"
+            " ORDER BY commits DESC, path LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    def cochange_for_file(self, path: str, limit: int = 6) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT CASE WHEN file_a=? THEN file_b ELSE file_a END AS partner,"
+            " shared_commits, confidence"
+            " FROM cochange WHERE file_a=? OR file_b=?"
+            " ORDER BY shared_commits DESC, confidence DESC, partner LIMIT ?",
+            (path, path, path, limit),
+        ).fetchall()
+
+    def cochange_neighbors_for_module(self, prefix: str, limit: int = 6) -> list[sqlite3.Row]:
+        p = prefix.rstrip("/")
+        like = f"{p}/%"
+        return self.db.execute(
+            "SELECT partner, SUM(shared_commits) shared_commits, MAX(confidence) confidence"
+            " FROM ("
+            "   SELECT file_b AS partner, shared_commits, confidence FROM cochange"
+            "     WHERE (file_a=? OR file_a LIKE ?) AND NOT (file_b=? OR file_b LIKE ?)"
+            "   UNION ALL"
+            "   SELECT file_a AS partner, shared_commits, confidence FROM cochange"
+            "     WHERE (file_b=? OR file_b LIKE ?) AND NOT (file_a=? OR file_a LIKE ?)"
+            " )"
+            " GROUP BY partner ORDER BY shared_commits DESC, confidence DESC, partner LIMIT ?",
+            (p, like, p, like, p, like, p, like, limit),
         ).fetchall()

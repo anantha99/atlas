@@ -38,7 +38,7 @@ Requires Python 3.10+. The language pack may download grammars on first use.
 
 ```bash
 pip install -e .
-atlas index  path/to/repo      # builds .atlas/index.db (incremental after the first run)
+atlas index  path/to/repo      # builds .atlas/index.db (add --scip index.scip for compiler-exact wiring)
 atlas serve  path/to/repo      # MCP over stdio (add --overlay DIR for external knowledge repo)
 atlas serve  --http :8080 --track https://github.com/org/repo.git --branch main
 atlas notes  check path/to/repo  # detect notes stale since verified_commit

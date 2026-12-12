@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .config import resolve_state_dir
+from .config import load_config, resolve_state_dir
 from .curator import format_pr_body, run_curate
 from .flags import load_flags
 from .indexer import index_repo
@@ -21,13 +21,27 @@ from .store import Store, open_store
 def cmd_index(args: argparse.Namespace) -> None:
     repo = Path(args.repo).resolve()
     state_root = resolve_state_dir(args.state_dir) or repo
+    cfg = load_config(repo, overlay=args.overlay)
     store = open_store(state_root, DB_REL)
     t = time.time()
-    res = index_repo(repo, store)
+    res = index_repo(
+        repo,
+        store,
+        scip_path=args.scip,
+        config_test_command=cfg.test_command,
+    )
     s = store.stats()
     print(f"{res['indexed']} indexed, {res['unchanged']} unchanged, {res['removed']} removed "
           f"in {time.time() - t:.1f}s")
-    print(f"{s['files']} files, {s['loc']:,} loc, {s['symbols']:,} symbols, {s['edges']:,} edges")
+    extra = []
+    if res["scip_edges"]:
+        extra.append(f"{res['scip_edges']:,} scip")
+    if res["test_links"]:
+        extra.append(f"{res['test_links']:,} test links")
+    if res["cochange_pairs"]:
+        extra.append(f"{res['cochange_pairs']:,} co-change pairs")
+    suffix = f" ({', '.join(extra)})" if extra else ""
+    print(f"{s['files']} files, {s['loc']:,} loc, {s['symbols']:,} symbols, {s['edges']:,} edges{suffix}")
     print(f"index: {store.path}")
 
 
@@ -263,6 +277,8 @@ def main(argv: list[str] | None = None) -> None:
 
     a = sub.add_parser("index", help="build or refresh the index")
     a.add_argument("repo", nargs="?", default=".")
+    a.add_argument("--scip", default=None, help="optional .scip protobuf index for compiler-exact wiring")
+    a.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
     a.add_argument("--state-dir", default=None, help="store index.db outside the repo (keeps unadopted repos clean)")
     a.set_defaults(fn=cmd_index)
 
