@@ -26,8 +26,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-import yaml
-
 from . import preferences
 from .config import AtlasConfig, load_config, resolve_overlay, resolve_state_dir
 from .flags import FLAGS_DIR, FLAGS_FILE, Flag, load_flags, resolve_flags
@@ -395,7 +393,7 @@ def _edit_target(root: Path, edit: ProposedEdit) -> Path:
     if not edit.path.startswith(GUARDRAILS_DIR + "/"):
         return validate_edit_path(root, edit.path)
     target = validate_edit_path(root, edit.path, candidate=True)
-    rule = Guardrail.parse(yaml.safe_load(edit.content))
+    rule = Guardrail.from_yaml(edit.content)
     if target.exists() or rule.status != "proposed" or list(rule.sources) != edit.citations:
         raise ValueError("Curator may only create new cited, proposed guardrails")
     return target

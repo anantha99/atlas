@@ -7,9 +7,17 @@ from pathlib import Path
 
 import yaml
 
-from .config import _load_yaml_under, resolve_overlay
+from .config import resolve_overlay
 
 GUARDRAILS_DIR = ".atlas/guardrails"
+
+
+class _GuardrailLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ValueError("Duplicate guardrail field")
+        return mapping
 
 
 @dataclass(frozen=True)
@@ -48,6 +56,13 @@ class Guardrail:
             raise ValueError("Expected exactly the guardrail schema fields")
         return cls(**data)
 
+    @classmethod
+    def from_yaml(cls, text: str) -> Guardrail:
+        try:
+            return cls.parse(yaml.load(text, Loader=_GuardrailLoader))
+        except (yaml.YAMLError, RecursionError) as exc:
+            raise ValueError("Malformed guardrail YAML") from exc
+
     def dump(self) -> str:
         return yaml.safe_dump(asdict(self), sort_keys=False, allow_unicode=True)
 
@@ -77,7 +92,10 @@ def load_guardrails(repo: Path, *, overlay: Path | str | None = None) -> dict[st
     rules = {}
     for path, root in paths.items():
         try:
-            rules[path] = Guardrail.parse(_load_yaml_under(root, path) or {})
-        except ValueError as exc:
+            file = root / path
+            if file.is_symlink() or not file.is_file() or file.resolve() != root.resolve() / path:
+                raise ValueError("Expected a regular guardrail file")
+            rules[path] = Guardrail.from_yaml(file.read_text(encoding="utf-8"))
+        except (OSError, RuntimeError, ValueError) as exc:
             raise ValueError(f"Invalid guardrail {path}: {exc}") from exc
     return rules

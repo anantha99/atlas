@@ -58,6 +58,15 @@ def test_no_symlinked_rule(tmp_path):
         load_guardrails(tmp_path)
 
 
+@pytest.mark.parametrize("duplicate", ["status: proposed", "severity: prefer"])
+def test_duplicate_fields_stop_context(tmp_path, duplicate):
+    (tmp_path / "mod.py").write_text("def run(): pass\n")
+    path = save(tmp_path, replace(RULE, scope="*"))
+    path.write_text(path.read_text() + duplicate + "\n")
+    text = call(build_server(tmp_path), "atlas_context", target="run")
+    assert "STOP" in text and "Duplicate" in text
+
+
 def call(server, tool, **kwargs):
     result = asyncio.run(server.call_tool(tool, kwargs))
     return "\n".join(item.text for item in getattr(result, "content", result))
