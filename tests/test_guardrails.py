@@ -40,6 +40,7 @@ def test_guardrail_layers_and_scope(tmp_path):
 @pytest.mark.parametrize("override", [
     {"status": None}, {"severity": "always"}, {"scope": "../other"}, {"sources": []},
     {"prefer": "raw requests"}, {"schema_version": True}, {"rationale": "  "}, {"extra": 1},
+    {"sources": ["bad\x1bsource"]}, {"scope": "src\x80"},
 ])
 def test_guardrail_schema(override):
     data = yaml.safe_load(RULE.dump())

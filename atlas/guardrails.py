@@ -31,8 +31,8 @@ class Guardrail:
         if not isinstance(self.sources, (list, tuple)) or not self.sources:
             raise ValueError("At least one source is required")
         for text in (self.scope, self.prefer, self.avoid, self.rationale, *self.sources):
-            if not isinstance(text, str) or not text.strip() or text.splitlines() != [text]:
-                raise ValueError("Guardrail fields must be nonempty, single-line strings")
+            if not isinstance(text, str) or not text.strip() or not text.isprintable():
+                raise ValueError("Guardrail fields must be nonempty, printable single-line strings")
         object.__setattr__(self, "sources", tuple(self.sources))
         if self.prefer.strip().casefold() == self.avoid.strip().casefold():
             raise ValueError("Prefer and avoid must be different options")
