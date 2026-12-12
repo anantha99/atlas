@@ -118,7 +118,10 @@ def test_model_cannot_write_policy(tmp_path):
         curator.apply_proposal(tmp_path, proposal)
 
 
-@pytest.mark.parametrize("alternative", ["import requests", "import os, requests as r", "from requests import get"])
+@pytest.mark.parametrize("alternative", [
+    "import requests", "import os, requests as r", "from requests import get",
+    "import requests\ntype Response[T] = list[T]",
+])
 def test_discovery_from_sibling_files_and_merged_reviews(tmp_path, monkeypatch, alternative):
     pkg = tmp_path / "src"
     pkg.mkdir()

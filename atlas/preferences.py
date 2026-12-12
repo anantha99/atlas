@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import re
 from collections import defaultdict
@@ -11,7 +10,7 @@ from typing import Iterator
 
 from .flags import Flag
 from .guardrails import Guardrail
-from .indexer import EXTENSIONS, extract, list_files
+from .indexer import EXTENSIONS, extract, list_files, parser_for
 
 
 def from_flag(flag: Flag) -> Guardrail:
@@ -56,15 +55,24 @@ IMPORT_PAIRS = {
 
 def _import_targets(path: Path) -> Iterator[str]:
     source = path.read_bytes()
-    if path.suffix == ".py":
-        for node in ast.walk(ast.parse(source)):
-            if isinstance(node, ast.Import):
-                yield from (alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-                yield node.module
-    else:
+    if path.suffix != ".py":
         _, edges = extract(EXTENSIONS[path.suffix], source)
         yield from (edge.dst for edge in edges if edge.kind == "import")
+        return
+    # Keep imports independent of the host interpreter's Python version.
+    stack = [parser_for("python").parse(source).root_node]
+    while stack:
+        node = stack.pop()
+        if node.type == "import_statement":
+            for item in node.children_by_field_name("name"):
+                module = item.child_by_field_name("name") or item
+                yield module.text.decode("utf-8", "replace")
+        elif node.type == "import_from_statement":
+            module = node.child_by_field_name("module_name")
+            if module and module.type == "dotted_name":
+                yield module.text.decode("utf-8", "replace")
+        else:
+            stack.extend(node.named_children)
 
 
 def from_code(repo: Path) -> Iterator[Guardrail]:
