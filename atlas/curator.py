@@ -12,6 +12,7 @@ to the default branch). With ``--dry-run``, only a unified diff is emitted.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -20,13 +21,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from . import preferences
 from .config import AtlasConfig, load_config, resolve_overlay, resolve_state_dir
 from .flags import FLAGS_DIR, FLAGS_FILE, Flag, load_flags, resolve_flags
+from .guardrails import GUARDRAILS_DIR, Guardrail, load_guardrails
 from .notes import (
     NOTES_DIR,
     Note,
@@ -67,6 +70,7 @@ class CurateInputs:
     stale_notes: list[StaleNote] = field(default_factory=list)
     head_sha: str | None = None
     state_dir: Path | None = None
+    review_preferences: list[Guardrail] = field(default_factory=list)
 
 
 @dataclass
@@ -197,6 +201,20 @@ def _fetch_github_changes(
     return items
 
 
+def _review_preferences(slug: str, token: str, changes: list[ChangeItem]) -> list[Guardrail]:
+    merged = {int(m[1]) for c in changes if (m := re.fullmatch(r"pr:#(\d+)", c.source_id))}
+    if not merged:
+        return []
+    url = f"https://api.github.com/repos/{slug}/pulls/comments?sort=updated&direction=desc&per_page=100"
+    try:
+        rows = _github_get_json(url, token)
+    except (urllib.error.URLError, OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    return [rule for row in rows if isinstance(row, dict) and (rule := preferences.from_review(row, merged))]
+
+
 def _local_git_changes(repo: Path, since: str | None, limit: int = 20) -> list[ChangeItem]:
     cmd = ["log", f"-n{limit}", "--format=%H%x1f%s%x1f%b%x1e"]
     if since:
@@ -302,6 +320,7 @@ def collect_inputs(
         head_sha = None
 
     changes: list[ChangeItem] = []
+    reviews: list[Guardrail] = []
     token = None if offline else (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
     if token:
         try:
@@ -312,6 +331,7 @@ def collect_inputs(
         if slug:
             try:
                 changes = _fetch_github_changes(slug, token, _since_iso_date(repo, since))
+                reviews = _review_preferences(slug, token, changes)
             except (urllib.error.URLError, OSError, json.JSONDecodeError):
                 changes = []
     if not changes:
@@ -330,6 +350,7 @@ def collect_inputs(
         stale_notes=stale_notes,
         head_sha=head_sha,
         state_dir=flag_root,
+        review_preferences=reviews,
     )
 
 
@@ -338,15 +359,16 @@ def _slugify(text: str) -> str:
     return slug[:60] or "curated-note"
 
 
-def validate_edit_path(repo: Path, rel_path: str) -> Path:
-    """Ensure proposed edits only target ``.atlas/notes/*.md`` or ``skills/*/SKILL.md``."""
+def validate_edit_path(repo: Path, rel_path: str, *, candidate: bool = False) -> Path:
+    """Model edits are limited to notes and skills; candidates use a separate path."""
     norm = rel_path.replace("\\", "/").strip()
     if not norm or norm.startswith("/") or ".." in Path(norm).parts:
         raise ValueError(f"Disallowed curator edit path: {rel_path!r}")
 
     is_note = bool(re.match(r"^\.atlas/notes/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.md$", norm))
     is_skill = bool(re.match(r"^skills/[A-Za-z0-9._-]+/SKILL\.md$", norm))
-    if not (is_note or is_skill):
+    is_rule = candidate and re.fullmatch(r"\.atlas/guardrails/preference-[a-f0-9]{16}\.yaml", rel_path)
+    if not (is_note or is_skill or is_rule):
         raise ValueError(
             f"Curator may only edit .atlas/notes/*.md or skills/*/SKILL.md, got: {rel_path!r}"
         )
@@ -359,12 +381,65 @@ def validate_edit_path(repo: Path, rel_path: str) -> Path:
             raise ValueError(f"Refusing to follow symlink in curator edit path: {rel_path!r}")
 
     target = repo_root / norm
-    allowed_root = (repo_root / NOTES_DIR) if is_note else (repo_root / "skills")
+    allowed_root = repo_root / (GUARDRAILS_DIR if is_rule else NOTES_DIR if is_note else "skills")
     try:
         target.resolve().relative_to(allowed_root.resolve())
     except ValueError as exc:
         raise ValueError(f"Curator edit path escapes allowlist root: {rel_path!r}") from exc
     return target
+
+
+def _edit_target(root: Path, edit: ProposedEdit) -> Path:
+    if not edit.path.startswith(GUARDRAILS_DIR + "/"):
+        return validate_edit_path(root, edit.path)
+    target = validate_edit_path(root, edit.path, candidate=True)
+    rule = Guardrail.from_yaml(edit.content)
+    if target.exists() or rule.status != "proposed" or list(rule.sources) != edit.citations:
+        raise ValueError("Curator may only create new cited, proposed guardrails")
+    return target
+
+
+def _add_preferences(inputs: CurateInputs, proposal: CurateProposal) -> None:
+    rules = load_guardrails(inputs.repo, overlay=inputs.overlay)
+    candidates: list[tuple[Guardrail, str | None]] = []
+    for flag in inputs.flags:
+        if flag.kind == "preference":
+            try:
+                candidates.append((preferences.from_flag(flag), flag.id))
+            except ValueError as exc:
+                proposal.dropped.append(DroppedItem(f"flag:{flag.id}", str(exc)))
+    candidates.extend((r, None) for r in inputs.review_preferences)
+    candidates.extend((r, None) for r in preferences.from_code(inputs.repo))
+
+    grouped: dict[tuple[str, ...], Guardrail] = {}
+    flags: dict[tuple[str, ...], list[str]] = {}
+    for rule, fid in candidates:
+        key = (rule.scope, *rule.choice, rule.severity)
+        if key in grouped:
+            first = grouped[key]
+            rule = replace(first, sources=tuple(dict.fromkeys(first.sources + rule.sources)))
+        grouped[key] = rule
+        if fid:
+            flags.setdefault(key, []).append(fid)
+    for key, rule in grouped.items():
+        digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+        path = f"{GUARDRAILS_DIR}/preference-{digest}.yaml"
+        if path in rules or any((r.scope, *r.choice, r.severity) == key for r in rules.values()):
+            for fid in flags.get(key, []):
+                proposal.dropped.append(DroppedItem(f"flag:{fid}", "Guardrail already exists; left open for review"))
+            continue
+        conflicts = [
+            name for name, r in rules.items()
+            if r.status == "active" and r.choice == rule.choice[::-1]
+            and (r.applies(rule.scope, inputs.config.scopes) or rule.applies(r.scope, inputs.config.scopes))
+        ]
+        warning = "Reverses " + ", ".join(conflicts) if conflicts else None
+        edit = ProposedEdit(path, rule.dump(), f"Review {rule.severity} preference for {rule.scope}",
+                            list(rule.sources), warning)
+        _edit_target(inputs.overlay or inputs.repo, edit)
+        proposal.edits.append(edit)
+        rules[path] = rule
+        proposal.resolved_flag_ids.extend(flags.get(key, []))
 
 
 def _detect_conflict(
@@ -846,7 +921,7 @@ def build_unified_diff(
     chunks: list[str] = []
 
     for edit in proposal.edits:
-        target = target_root / edit.path
+        target = _edit_target(target_root, edit)
         before = target.read_text("utf-8", "replace") if target.is_file() else ""
         from_label = f"a/{edit.path}" if before else "/dev/null"
         diff = difflib.unified_diff(
@@ -891,9 +966,11 @@ def apply_proposal(
     touched: list[str] = []
 
     for edit in proposal.edits:
-        target = validate_edit_path(target_root, edit.path)
+        target = _edit_target(target_root, edit)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(edit.content, encoding="utf-8")
+        mode = "x" if edit.path.startswith(GUARDRAILS_DIR + "/") else "w"
+        with target.open(mode, encoding="utf-8") as out:
+            out.write(edit.content)
         touched.append(edit.path)
 
     if flag_root == target_root:
@@ -910,6 +987,9 @@ def format_pr_body(proposal: CurateProposal, prove_summary: str | None = None) -
     lines = ["## Atlas Curator Proposal", ""]
     if proposal.edits:
         lines.append("### Proposed knowledge updates")
+        if any(e.path.startswith(GUARDRAILS_DIR + "/") for e in proposal.edits):
+            lines.append("Guardrails are inactive. To approve a rule, review its scope and sources "
+                         "and change `status: proposed` to `status: active` before merging.")
         for e in proposal.edits:
             cites = ", ".join(f"`{c}`" for c in e.citations)
             lines.append(f"- `{e.path}` — {e.summary} (sources: {cites})")
@@ -1060,8 +1140,11 @@ def run_curate(
     )
     write_root = inputs.overlay or inputs.repo
     curator: CuratorClient = client or (StubCurator() if use_stub else OpenAICompatCurator(model=model))
-    raw_proposal = curator.propose(inputs)
-    proposal = validate_proposal(inputs, raw_proposal)
+    note_inputs = replace(inputs, flags=[f for f in inputs.flags if f.kind != "preference"],
+                          review_preferences=[])
+    raw_proposal = curator.propose(note_inputs)
+    proposal = validate_proposal(note_inputs, raw_proposal)
+    _add_preferences(inputs, proposal)
     diff = build_unified_diff(
         inputs.repo,
         proposal,

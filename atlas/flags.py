@@ -16,7 +16,7 @@ from pathlib import Path
 
 FLAGS_DIR = ".atlas/flags"
 FLAGS_FILE = "flags.jsonl"
-VALID_KINDS = ("missing", "wrong", "stale")
+VALID_KINDS = ("missing", "wrong", "stale", "preference")
 
 _WRITE_LOCK = threading.Lock()
 

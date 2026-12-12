@@ -4,10 +4,9 @@
 
 **A map of any codebase, served over MCP, shared by everyone who works on it.**
 
-Atlas indexes a repository with tree-sitter into a small SQLite map — files,
-symbols, call/import/extends edges, and human notes — and exposes it to coding
-agents (Claude Code, Copilot, Cursor, anything that speaks MCP) through seven
-tools. The agent asks Atlas *where* things are, then reads the files itself.
+Atlas indexes a repository with tree-sitter and optional SCIP references.
+Before editing, a coding agent can ask for the team's rules alongside the
+relevant code, tests, history, notes and optional requirements.
 
 Atlas is a map, not the territory. It does not run workflows, analyse logs, or
 write code. Those are agent skills; Atlas is what the skills consult.
@@ -23,14 +22,14 @@ Atlas already has three starting pieces:
 - **Domain knowledge:** `.atlas/notes/` holds project conventions, decisions, and gotchas.
 - **Skills:** `skills/` shows agents how to use the map to do the work.
 
-The map exists today; the feedback and curation loop is planned.
+Agents can suggest better options without changing active team policy.
+The curator turns evidence into reviewable proposals.
 
 ## Why
 
-A coding agent on an unfamiliar repo spends most of its tokens grepping and
-reading the wrong files. A map removes that. The bet: a cheap model with Atlas
-resolves issues about as well as a frontier model without it, at a fraction of
-the cost. The benchmark in the roadmap below is how we plan to check.
+Several implementations may pass the tests, but only one may respect a
+project's compatibility guarantees or conventions. The goal is to measure
+whether frontier coding agents make better choices with that context.
 
 ## Install
 
@@ -119,10 +118,27 @@ from one local run and will vary with the checkout and machine.
 | `atlas_symbol` | Where is *X* defined, what does it extend and call, how many places use it? |
 | `atlas_dependents` | Who calls / imports / extends *X*? Check before changing it. |
 | `atlas_module` | What is in this directory? Files, main symbols, imports. |
+| `atlas_context` | Which rules apply here? What depends on this target, and what should I test? |
+| `atlas_propose` | Submit a cited preference for review, without activating it. |
+| `atlas_requirement` | Which modules, PRs and symbols are linked to an issue? |
 | `atlas_note` | Record something the code doesn't say. Saved to `.atlas/notes/` in the repo. |
 | `atlas_flag` | Flag `missing`, `wrong`, or `stale` knowledge in `.atlas/flags/` for a curator. |
 
-Output is compact plain text, chosen for small models.
+## A decision before an edit
+
+```bash
+atlas query . atlas_context target=Atlas.refresh
+atlas query . atlas_propose scope=atlas prefer="index_repo" avoid="a second indexing pipeline" \
+  rationale="Keep CLI and server refresh behavior consistent" evidence="atlas/server.py:Atlas.refresh"
+atlas curate . --stub --dry-run
+```
+
+The first call returns up to 4,000 characters. Use `file::qualname` for
+ambiguous names. The second records a runtime flag. The third previews a
+candidate in `.atlas/guardrails/` alongside any other curator edits. To
+approve, review its sources, scope and tradeoffs, change `status: proposed`
+to `status: active` in a PR and merge it. A proposal alone never authorizes
+an exception. See the [guardrail contract](SPEC.md#34-team-guardrails).
 
 ## How it works
 
@@ -143,12 +159,10 @@ flowchart LR
 - **Incremental.** Every file is hashed; a reindex re-parses only what changed.
   The index records the git SHA it was built from.
 - **Two layers of facts.** Machine-derived facts live in `.atlas/index.db`
-  (gitignored, rebuilt anywhere). Human facts live as Markdown in
-  `.atlas/notes/` — versioned, reviewed in PRs, shared with the whole team,
+  (gitignored, rebuilt anywhere). Human knowledge lives in
+  `.atlas/notes/` and `.atlas/guardrails/` — versioned, reviewed in PRs, shared with the whole team,
   surviving any reindex. That is what makes the memory multiplayer: git is the
   coordination layer.
-- **Small tool surface.** Seven tools, each answering one question, so a weak
-  model can't get lost in them.
 
 ## Skills
 

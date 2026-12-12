@@ -22,7 +22,7 @@ verifiable codebase memory across any repository without vendor lock-in.
      curator policy, and test/prove command without breaking universal parsers.
 2. **Canonical knowledge vs. derived/runtime state:**
    - Curated notes (`.atlas/notes/*.md`), skills (`skills/*/SKILL.md`), and
-     `.atlas/config.yaml` are canonical, human-reviewable Git artifacts.
+     `.atlas/guardrails/*.yaml` and `.atlas/config.yaml` are canonical, human-reviewable Git artifacts.
    - The tree-sitter index (`.atlas/index.db`), embeddings, and runtime agent
      traces are derived/ephemeral state and are never committed.
 3. **Two-tier storage (External Overlay + In-Repo):**
@@ -47,6 +47,8 @@ verifiable codebase memory across any repository without vendor lock-in.
 <repo-or-overlay-root>/
 ├── .atlas/
 │   ├── config.yaml           # Optional Layer 2 repo manifest
+│   ├── guardrails/
+│   │   └── <slug>.yaml       # One team decision per file
 │   ├── notes/
 │   │   └── <slug>.md         # Curated domain notes (v1 YAML frontmatter)
 │   ├── flags/
@@ -134,6 +136,55 @@ or a status-update record sharing the same `id`:
 When serving in overlay mode or on a shared hub, flags may stay in the local or
 server runtime store instead of being committed to upstream Git history.
 
+### 3.4 Team guardrails
+
+Schema: [`schemas/guardrail.schema.json`](schemas/guardrail.schema.json).
+This is an additive extension; no manifest upgrade or separate database is required.
+Example `.atlas/guardrails/http-client.yaml`:
+
+```yaml
+schema_version: 1
+scope: src/api
+severity: must
+prefer: shared client
+avoid: raw requests
+rationale: Preserve the project's timeout policy
+sources: ["pr:#42", "code:src/api/client.py"]
+status: active
+```
+
+- All fields are required. Use distinct, single-line options. `scope` is `'*'`
+  (global), an exact repository-relative file, a directory prefix on a path
+  boundary, or a configured scope label matching a path segment or file stem.
+  Rules load from the overlay then repo, with repo filenames winning.
+- `atlas_context(target)` accepts a symbol, `file::qualname`, file, directory
+  or configured scope. For unindexed files and directories sharing a name
+  with a symbol or scope, use `./name` to select the path. Check each
+  file separately for narrower rules. Active `must` rules take precedence over
+  `prefer` defaults. Directly reversed options are compared ignoring case;
+  conflicting mandatory rules, invalid policy or oversized policy require a
+  human check. Natural-language equivalence is not inferred. The coding agent
+  applies the rules; Atlas does not enforce them against diffs.
+- The bundle distinguishes syntax and SCIP references. Linked tests and
+  co-changes are leads, not coverage or proof. Notes marked stale require
+  verification. Requirements appear only when linked. The 4,000-character
+  limit prioritizes policy over supporting evidence.
+- `atlas_propose(scope, prefer, avoid, rationale, evidence, severity="prefer")`
+  records a `preference` flag under the runtime state root. Its target is
+  the scope and its detail is JSON with the other fields. A flag is not policy.
+- `atlas curate` groups matching options, cites their sources and creates
+  **proposed** rules only. The model cannot write guardrails. A human must
+  review and set `status: active` in Git. Merging a proposed file without
+  changing the status leaves it inactive. Re-querying reads current files.
+- Discovery is deliberately limited: sample the first 500 sorted Python/Java
+  files (at most 256 KB each) for sibling import patterns (`httpx` vs
+  `requests`, `pytest` vs `unittest`, JUnit Jupiter vs JUnit 4 `Test`).
+  Three or more matching files with no sampled alternative suggest a candidate.
+  Online GitHub curation also checks up to 100 recent inline comments on
+  recently merged PRs in the change sample for explicit statements such as
+  “We prefer X over Y because Z.” These are suggestions, not votes or proof
+  of consensus. `--stub` and `--offline` skip GitHub.
+
 ---
 
 ## 4. Layer 2 — Repo-Personalized Manifest (`.atlas/config.yaml`)
@@ -181,10 +232,12 @@ meta:
      `verified_commit` and `git diff --name-only <verified_commit>..HEAD`
      touches any file, directory, or glob listed in `about`.
 2. **Curator guardrails (`atlas curate`):**
-   - May only edit `.atlas/notes/*.md` and `skills/*/SKILL.md` (with symlink
+   - Model edits are limited to `.atlas/notes/*.md` and `skills/*/SKILL.md`.
+     Deterministic discovery may additionally create new, inactive
+     `.atlas/guardrails/preference-<digest>.yaml` files (with symlink
      confinement inside the write root).
    - Every proposed edit must cite at least one source (`flag:`, `stale:`,
-     `pr:`, `issue:`, `commit:`, or `trace:`).
+     `pr:`, `issue:`, `commit:`, `review:`, `code:` or `trace:`).
    - Potential contradictions with existing notes must carry an explicit
      conflict warning rather than silently overwriting truth.
    - Never pushes to protected branches (`main`/`master`); changes are proposed

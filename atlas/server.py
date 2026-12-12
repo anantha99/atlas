@@ -1,7 +1,6 @@
 """MCP server exposing the map (stdio and streamable HTTP with /healthz & /webhook).
 
-Five read tools and two write tools. Output is compact plain text, because
-the target consumers are cheap models that read prose better than JSON.
+Output is compact plain text for coding agents.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .config import AtlasConfig, SPEC_VERSION, load_config, resolve_overlay, resolve_state_dir
+from .context import decision_context
 from .federation import (
     ALLOWED_PEER_TOOLS,
     DEFAULT_PEER_TIMEOUT,
@@ -31,6 +31,7 @@ from .federation import (
     sanitize_peer_url,
 )
 from .flags import load_flags, write_flag
+from .guardrails import Guardrail
 from .indexer import index_repo
 from .notes import detect_stale_notes, load_notes, notes_about, write_note
 from .store import Store, open_store
@@ -513,8 +514,8 @@ def build_server(
     atlas.refresh()
     mcp = MCPServer("atlas", instructions=(
         "Atlas is a map of this codebase. Call atlas_overview first to learn the "
-        "modules, then atlas_search / atlas_symbol / atlas_dependents / atlas_module "
-        "to find where things live before reading files. Atlas is a map, not the "
+        "modules. Use atlas_context before editing; follow MUST rules, apply PREFER "
+        "when compatible and propose improvements via atlas_propose. Atlas is a map, not the "
         "territory: it names files and lines, you read them."
     ))
     mcp._atlas = atlas  # type: ignore[attr-defined]
@@ -693,6 +694,13 @@ def build_server(
         return "\n".join(out)
 
     @mcp.tool()
+    def atlas_context(target: str) -> str:
+        """Before editing: scoped rules, wiring, tests, history, notes and requirements.
+        Use a symbol, file::qualname, file, directory or configured scope."""
+        with atlas.lock:
+            return decision_context(atlas.repo, atlas.store, atlas.config, atlas.notes, atlas.overlay, target)
+
+    @mcp.tool()
     def atlas_search(query: str, limit: int = 15) -> str:
         """Search symbols (names, signatures, docstrings) and team notes.
         Use words from the issue or feature, e.g. 'session cookie expiry'."""
@@ -786,10 +794,27 @@ def build_server(
         return f"Saved {rel}. Commit it so others get it."
 
     @mcp.tool()
+    def atlas_propose(
+        scope: str, prefer: str, avoid: str, rationale: str, evidence: str,
+        severity: str = "prefer", ctx: Context | None = None,
+    ) -> str:
+        """Propose a better option with a source (file:line or PR). Never changes active rules."""
+        rule = Guardrail(scope, prefer, avoid, rationale, (evidence,), severity)
+        _, flag = write_flag(
+            atlas.state_dir, "preference", rule.scope,
+            json.dumps({"prefer": prefer, "avoid": avoid, "rationale": rationale,
+                        "severity": severity, "evidence": evidence}, ensure_ascii=False),
+            commit=atlas.indexed_sha, agent=_client_name(ctx),
+        )
+        return f"Proposed {flag.id} for maintainer review. Active guardrails are unchanged."
+
+    @mcp.tool()
     def atlas_flag(kind: str, target: str, detail: str, ctx: Context | None = None) -> str:
         """Flag missing, wrong, or stale knowledge in the map, notes, or skills
         for a curator to fix. `kind` must be 'missing', 'wrong', or 'stale';
         `target` is a symbol, path, note, or skill; `detail` describes the gap."""
+        if kind.strip().lower() == "preference":
+            raise ValueError("Use atlas_propose for preferences.")
         rel, flag = write_flag(
             atlas.state_dir,
             kind,

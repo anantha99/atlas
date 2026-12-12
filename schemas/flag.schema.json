@@ -8,7 +8,7 @@
       "required": ["id", "kind", "target", "detail", "created_at", "status"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
-        "kind": { "type": "string", "enum": ["missing", "wrong", "stale"] },
+        "kind": { "type": "string", "enum": ["missing", "wrong", "stale", "preference"] },
         "target": { "type": "string", "minLength": 1 },
         "detail": { "type": "string", "minLength": 1 },
         "created_at": { "type": "string", "format": "date-time" },

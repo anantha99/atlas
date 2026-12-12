@@ -324,7 +324,7 @@ def main(argv: list[str] | None = None) -> None:
     dl.add_argument("--state-dir", default=None, help="external state directory where runtime flags are stored")
     dl.set_defaults(fn=cmd_flags_list)
 
-    e = sub.add_parser("curate", help="draft note/skill updates from flags, PRs, and traces")
+    e = sub.add_parser("curate", help="draft notes, skills and proposed guardrails from repo evidence")
     e.add_argument("repo", nargs="?", default=".")
     e.add_argument("--since", default=None, help="git SHA or ISO date (YYYY-MM-DD) to scope changes")
     e.add_argument("--traces", default=None, help="optional path to agent run traces JSONL")
