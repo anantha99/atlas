@@ -13,13 +13,26 @@ from .store import Store
 MAX_CONTEXT = 4000
 
 
-def _resolve(store: Store, target: str, scopes: list[str]):
+def _resolve(repo: Path, store: Store, target: str, scopes: list[str]):
     path, sep, name = target.partition("::")
     if not sep:
+        if Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError("Use a repository-relative path.")
+        path = Path(path).as_posix()
         if store.db.execute("SELECT 1 FROM files WHERE path=?", (path,)).fetchone():
             return path, None, False
         if store.db.execute("SELECT 1 FROM files WHERE instr(path, ?)=1 LIMIT 1", (path + "/",)).fetchone():
             return path, None, True
+        # Documentation and configuration still have team policy and notes.
+        candidate = repo / path
+        try:
+            if candidate.resolve() == candidate:
+                if candidate.is_file():
+                    return path, None, False
+                if candidate.is_dir():
+                    return path, None, True
+        except (OSError, RuntimeError, ValueError):
+            pass
         if path in scopes:
             roots = set()
             for row in store.db.execute("SELECT path FROM files ORDER BY path"):
@@ -114,7 +127,7 @@ def decision_context(repo: Path, store: Store, config: AtlasConfig, notes: list[
     if not target:
         return "Provide a symbol, file, directory or configured scope."
     try:
-        path, symbol, directory = _resolve(store, target, config.scopes)
+        path, symbol, directory = _resolve(repo, store, target, config.scopes)
     except ValueError as exc:
         return str(exc)[:MAX_CONTEXT]
     try:

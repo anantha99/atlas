@@ -182,3 +182,11 @@ def test_context_approval_conflict_and_budget(tmp_path):
     assert "STOP: guardrails exceed" in context() and len(context()) <= 4000
     path.write_text("status: active")
     assert "STOP: cannot verify" in context()
+
+
+def test_context_for_non_code_files(tmp_path):
+    (tmp_path / "README.md").write_text("Docs")
+    save(tmp_path, replace(RULE, scope="README.md"))
+    server = build_server(tmp_path)
+    assert "[MUST] client" in call(server, "atlas_context", target="./README.md")
+    assert "repository-relative" in call(server, "atlas_context", target="../outside.md")
