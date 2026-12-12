@@ -409,12 +409,14 @@ class Store:
         t_quals = [q for q in target_qualnames if q]
 
         # Prefer compiler-exact SCIP edges when present for this symbol.
-        scip_clauses = ["dst_symbol = ?", "dst_symbol LIKE ?"]
-        scip_params: list[object] = [name, f"%.{short}"]
+        scip_params: list[object] = []
         if t_quals:
             ph = ",".join("?" for _ in t_quals)
-            scip_clauses.append(f"dst_symbol IN ({ph})")
+            scip_clauses = [f"dst_symbol IN ({ph})"]
             scip_params.extend(t_quals)
+        else:
+            scip_clauses = ["dst_symbol = ?", "dst_symbol LIKE ?"]
+            scip_params.extend([name, f"%.{name}"])
         scip_where = f"source='scip' AND ({' OR '.join(scip_clauses)})"
         if t_files:
             fph = ",".join("?" for _ in t_files)
