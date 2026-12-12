@@ -233,7 +233,18 @@ def list_files(repo: Path) -> list[str]:
             and not any(part in IGNORE_DIRS for part in Path(p).parts)]
 
 
-def index_repo(repo: Path, store: Store, log=print) -> dict:
+def index_repo(
+    repo: Path,
+    store: Store,
+    log=print,
+    *,
+    scip_path: Path | str | None = None,
+    config_test_command: str = "",
+) -> dict:
+    from .evolution import extract_evolution
+    from .proof import build_test_links, detect_test_runner
+    from .scip import find_scip_file, ingest_scip
+
     repo = repo.resolve()
     known = store.file_hashes()
     present = set(list_files(repo))
@@ -262,8 +273,29 @@ def index_repo(repo: Path, store: Store, log=print) -> dict:
             store.commit()
             log(f"  {changed} files…")
 
+    resolved_scip = Path(scip_path) if scip_path else find_scip_file(repo)
+    scip_edges = 0
+    if resolved_scip is not None and resolved_scip.is_file():
+        scip_res = ingest_scip(repo, store, resolved_scip)
+        scip_edges = int(scip_res["edges"])
+
+    runner, test_cmd = detect_test_runner(repo, config_test_command)
+    store.set_meta("test_runner", runner)
+    store.set_meta("test_command", test_cmd)
+    test_link_count = build_test_links(store)
+    churn_count, cochange_count = extract_evolution(repo, store)
+
     store.set_meta("repo", str(repo))
     store.set_meta("git_sha", git(repo, "rev-parse", "HEAD") or "")
     store.set_meta("git_remote", git(repo, "remote", "get-url", "origin") or "")
     store.commit()
-    return {"indexed": changed, "removed": len(stale), "unchanged": len(present) - changed}
+    return {
+        "indexed": changed,
+        "removed": len(stale),
+        "unchanged": len(present) - changed,
+        "scip_edges": scip_edges,
+        "test_links": test_link_count,
+        "test_command": test_cmd,
+        "churn_files": churn_count,
+        "cochange_pairs": cochange_count,
+    }

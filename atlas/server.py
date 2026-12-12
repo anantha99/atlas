@@ -139,6 +139,8 @@ class Atlas:
             remote = self.store.get_meta("git_remote")
             mods = [m["module"] for m in self.store.modules()[:50]]
             req_count = self.store.requirement_count()
+            edge_src = self.store.edge_sources()
+            test_cmd = self.store.get_meta("test_command") or ""
         cfg = self.config
         notes = self.notes
         stale = detect_stale_notes(self.repo, notes)
@@ -162,6 +164,8 @@ class Atlas:
             "note_count": len(notes),
             "stale_count": len(stale),
             "requirement_count": req_count,
+            "wiring": "scip" if edge_src.get("scip", 0) > 0 else "treesitter",
+            "test_command": cfg.test_command or test_cmd,
             "overlay": self.overlay is not None,
             "peers": [sanitize_peer_url(p) for p in cfg.peers],
             "endpoint": endpoint,
@@ -234,12 +238,38 @@ class Atlas:
                     ).fetchall()
                     if calls:
                         out.append("  calls: " + ", ".join(c["dst"] for c in calls))
-                deps = self.store.dependents(name, 200)
-                out.append(f"Dependents: {len(deps)} sites (use atlas_dependents for the list)")
+                t_files = [r["file"] for r in rows]
+                t_quals = [r["qualname"] for r in rows]
+                deps = self.store.dependents(
+                    name, 200, target_files=t_files, target_qualnames=t_quals
+                )
+                is_scip = bool(deps) and deps[0]["source"] == "scip"
+                tag = " [SCIP-exact]" if is_scip else ""
+                out.append(f"Dependents: {len(deps)} sites{tag} (use atlas_dependents for the list)")
+
+                tests = self.store.tests_for_symbol(qualnames=t_quals, files=t_files, limit=6)
+                if tests:
+                    test_cmd = self.config.test_command or (self.store.get_meta("test_command") or "")
+                    t_list = ", ".join(t["test_file"] for t in tests)
+                    cmd_hint = f"  ({test_cmd})" if test_cmd else ""
+                    out.append(f"Tests: {t_list}{cmd_hint}")
+
+                cochange_seen: dict[str, int] = {}
+                for fp in dict.fromkeys(t_files):
+                    for cc in self.store.cochange_for_file(fp, limit=5):
+                        partner = cc["partner"]
+                        if partner not in t_files:
+                            cochange_seen[partner] = max(cochange_seen.get(partner, 0), cc["shared_commits"])
+                if cochange_seen:
+                    top_cc = sorted(cochange_seen.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+                    out.append(
+                        "Co-change: " + ", ".join(f"{p} ({n})" for p, n in top_cc)
+                    )
+
                 linked_reqs = self.store.requirements_for_symbol(
                     name,
-                    qualnames=[r["qualname"] for r in rows],
-                    files=[r["file"] for r in rows],
+                    qualnames=t_quals,
+                    files=t_files,
                 )
                 if linked_reqs:
                     out.append(_fmt_linked_requirements(linked_reqs))
@@ -273,9 +303,17 @@ class Atlas:
         unavailable_out: list[str] | None = None,
     ) -> tuple[bool, str]:
         with self.lock:
-            rows = self.store.dependents(name, limit)
+            sym_rows = self.store.symbol(name)
+            rows = self.store.dependents(
+                name,
+                limit,
+                target_files=[r["file"] for r in sym_rows],
+                target_qualnames=[r["qualname"] for r in sym_rows],
+            )
         if rows:
-            out = [f"{len(rows)} dependents of '{name}':"]
+            is_scip = rows[0]["source"] == "scip"
+            tag = " (SCIP-exact)" if is_scip else ""
+            out = [f"{len(rows)} dependents of '{name}'{tag}:"]
             for r in rows:
                 where = r["src_symbol"] or "(module level)"
                 out.append(f"- {r['kind']} from {where}  {r['src_file']}:{r['line']}")
@@ -603,17 +641,27 @@ def build_server(
             sha = (atlas.store.get_meta("git_sha") or "?")[:12]
             mods = atlas.store.modules()[:25]
             req_stats = atlas.store.requirement_stats()
+            edge_src = atlas.store.edge_sources()
+            test_cmd = atlas.store.get_meta("test_command") or ""
+            hot = atlas.store.hot_files(limit=5)
         notes = atlas.notes
         stale = detect_stale_notes(atlas.repo, notes)
         stale_paths = {st.note.path for st in stale}
         cfg = atlas.config
+        scip_n = edge_src.get("scip", 0)
+        ts_n = edge_src.get("treesitter", 0)
+        wiring_str = f"SCIP ({scip_n:,}) + tree-sitter ({ts_n:,})" if scip_n > 0 else "tree-sitter"
         out = [
             f"Repo: {remote}",
             f"Commit: {sha}",
             f"{s['files']} files, {s['loc']:,} lines, {s['symbols']:,} symbols, {s['edges']:,} edges",
             "Languages: " + ", ".join(f"{k} ({v})" for k, v in s["languages"].items()),
+            f"Wiring: {wiring_str}",
             f"Open flags: {len(atlas.open_flags)}",
         ]
+        effective_test_cmd = cfg.test_command or test_cmd
+        if effective_test_cmd:
+            out.append(f"Test command: {effective_test_cmd}")
         if stale:
             out.append(f"Stale notes: {len(stale)}")
         if cfg.scopes:
@@ -630,6 +678,10 @@ def build_server(
         out.extend(["", "Modules (by size):"])
         for m in mods:
             out.append(f"- {m['module']}: {m['files']} files, {m['loc']:,} loc, {m['symbols']} symbols")
+        if hot:
+            out.extend(["", "Hot files (recent churn):"])
+            for h in hot:
+                out.append(f"- {h['path']} ({h['commits']} commits, last {h['last_date'] or h['last_commit']})")
         if req_stats["total"] > 0 and req_stats["by_module"]:
             out.extend(["", "Requirements by module:"])
             for m in req_stats["by_module"][:10]:
@@ -679,9 +731,24 @@ def build_server(
                 for i in atlas.store.file_imports(f["path"]):
                     imports[i] = imports.get(i, 0) + 1
             mod_reqs = atlas.store.requirements_for_module(path)
+            mod_tests = atlas.store.tests_for_module(path, limit=8)
+            mod_hot = atlas.store.hot_files(path, limit=5)
+            mod_cc = atlas.store.cochange_neighbors_for_module(path, limit=5)
+            test_cmd = atlas.store.get_meta("test_command") or ""
         if imports:
             top_imp = sorted(imports.items(), key=lambda kv: -kv[1])[:15]
             out.append("Imports: " + ", ".join(k for k, _ in top_imp))
+        if mod_tests:
+            effective_test_cmd = atlas.config.test_command or test_cmd
+            cmd_hint = f"  ({effective_test_cmd})" if effective_test_cmd else ""
+            out.append("Tests: " + ", ".join(t["test_file"] for t in mod_tests) + cmd_hint)
+        if mod_hot:
+            out.append("Hot files: " + ", ".join(f"{h['path']} ({h['commits']})" for h in mod_hot))
+        if mod_cc:
+            out.append(
+                "Co-change neighbors: "
+                + ", ".join(f"{c['partner']} ({c['shared_commits']})" for c in mod_cc)
+            )
         if mod_reqs:
             out.append(_fmt_linked_requirements(mod_reqs))
         out.append(_fmt_notes(notes_about(atlas.notes, path)))
