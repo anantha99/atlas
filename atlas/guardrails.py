@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import yaml
 from .config import resolve_overlay
 
 GUARDRAILS_DIR = ".atlas/guardrails"
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 
 
 class _GuardrailLoader(yaml.SafeLoader):
@@ -39,8 +41,8 @@ class Guardrail:
         if not isinstance(self.sources, (list, tuple)) or not self.sources:
             raise ValueError("At least one source is required")
         for text in (self.scope, self.prefer, self.avoid, self.rationale, *self.sources):
-            if not isinstance(text, str) or not text.strip() or not text.isprintable():
-                raise ValueError("Guardrail fields must be nonempty, printable single-line strings")
+            if not isinstance(text, str) or not text.strip() or _CONTROL.search(text):
+                raise ValueError("Expected nonempty single-line strings without control characters")
         object.__setattr__(self, "sources", tuple(self.sources))
         if self.prefer.strip().casefold() == self.avoid.strip().casefold():
             raise ValueError("Prefer and avoid must be different options")

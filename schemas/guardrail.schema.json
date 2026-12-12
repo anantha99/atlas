@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schema_version", "scope", "prefer", "avoid", "severity", "rationale", "sources", "status"],
   "$defs": {
-    "text": {"type": "string", "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$"}
+    "text": {"type": "string", "pattern": "^(?=.*\\S)(?!.*[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ud800-\\udfff]).+$"}
   },
   "properties": {
     "schema_version": {"const": 1},

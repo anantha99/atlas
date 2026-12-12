@@ -51,6 +51,14 @@ def test_guardrail_schema(override):
         Guardrail.parse(data)
 
 
+def test_unicode_spacing_in_guardrails(tmp_path):
+    rule = replace(RULE, rationale="Keep\u00a0timeouts")
+    save(tmp_path, rule)
+    assert list(load_guardrails(tmp_path).values()) == [rule]
+    with pytest.raises(ValueError):
+        replace(rule, rationale="Keep\u2028timeouts")
+
+
 def test_no_symlinked_rule(tmp_path):
     path = save(tmp_path, RULE)
     path.with_name("link.yaml").symlink_to(path)
