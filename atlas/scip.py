@@ -147,8 +147,18 @@ class ScipIndex:
     documents: list[ScipDocument] = field(default_factory=list)
 
 
+def _parse_typed_range_line(buf: bytes) -> int:
+    """Decode start line (0-based) from SingleLineRange (field 1=line) or MultiLineRange (field 1=start_line)."""
+    line = 0
+    for fnum, wtype, val in _iter_fields(buf):
+        if fnum == 1 and wtype == 0 and isinstance(val, int):
+            line = val
+    return line
+
+
 def _parse_occurrence(buf: bytes) -> ScipOccurrence | None:
     rng: list[int] = []
+    typed_line: int | None = None
     symbol = ""
     roles = 0
     for fnum, wtype, val in _iter_fields(buf):
@@ -157,13 +167,19 @@ def _parse_occurrence(buf: bytes) -> ScipOccurrence | None:
                 rng.extend(_decode_packed_varints(val))
             elif wtype == 0 and isinstance(val, int):
                 rng.append(val)
+        elif fnum in (8, 9) and wtype == 2 and isinstance(val, bytes):
+            typed_line = _parse_typed_range_line(val)
         elif fnum == 2 and wtype == 2 and isinstance(val, bytes):
             symbol = val.decode("utf-8", "replace")
         elif fnum == 3 and wtype == 0 and isinstance(val, int):
             roles = val
-    if not symbol or not rng:
+    if not symbol:
         return None
-    # SCIP ranges are 0-based: [start_line, start_char, end_char] or [sl, sc, el, ec]
+    if typed_line is not None:
+        return ScipOccurrence(line=typed_line + 1, symbol=symbol, roles=roles)
+    if not rng:
+        return None
+    # Legacy SCIP ranges are 0-based: [start_line, start_char, end_char] or [sl, sc, el, ec]
     return ScipOccurrence(line=rng[0] + 1, symbol=symbol, roles=roles)
 
 
