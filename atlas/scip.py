@@ -193,11 +193,11 @@ def _parse_symbol_info(buf: bytes) -> ScipSymbolInfo | None:
     for fnum, wtype, val in _iter_fields(buf):
         if fnum == 1 and wtype == 2 and isinstance(val, bytes):
             sym = val.decode("utf-8", "replace")
-        elif fnum == 3 and wtype == 2 and isinstance(val, bytes):
+        elif fnum == 4 and wtype == 2 and isinstance(val, bytes):
             rel = _parse_relationship(val)
             if rel is not None:
                 rels.append(rel)
-        elif fnum == 5 and wtype == 2 and isinstance(val, bytes):
+        elif fnum == 6 and wtype == 2 and isinstance(val, bytes):
             display = val.decode("utf-8", "replace")
     if not sym:
         return None
@@ -289,9 +289,9 @@ def encode_scip_index(idx: ScipIndex) -> bytes:
                     rbuf.extend(_encode_field_varint(4, 1))
                 if rel.is_definition:
                     rbuf.extend(_encode_field_varint(5, 1))
-                sbuf.extend(_encode_field_bytes(3, bytes(rbuf)))
+                sbuf.extend(_encode_field_bytes(4, bytes(rbuf)))
             if si.display_name:
-                sbuf.extend(_encode_field_str(5, si.display_name))
+                sbuf.extend(_encode_field_str(6, si.display_name))
             dbuf.extend(_encode_field_bytes(3, bytes(sbuf)))
         if doc.language:
             dbuf.extend(_encode_field_str(4, doc.language))
