@@ -101,7 +101,7 @@ def _evidence(store: Store, path: str, symbol, module: str, directory: bool) -> 
                 f"{r['src_file']}:{r['line']}" for r in deps))
     edges = store.db.execute(
         "SELECT DISTINCT source,kind,dst,dst_file,dst_symbol FROM edges"
-        " WHERE (src_file=:path OR instr(src_file,:path||'/')=1)"
+        " WHERE (:path='.' OR src_file=:path OR instr(src_file,:path||'/')=1)"
         " AND (:qual='' OR src_symbol=:qual OR instr(src_symbol,:qual||'.')=1)"
         " ORDER BY source,kind,dst,dst_file,dst_symbol LIMIT 6", {"path": path, "qual": qual})
     wiring = [f"{e['kind']} {e['dst_file']}::{e['dst_symbol']} (SCIP)" if e["source"] == "scip"
@@ -110,7 +110,7 @@ def _evidence(store: Store, path: str, symbol, module: str, directory: bool) -> 
         lines.append("Wiring: " + ", ".join(wiring))
     if directory:
         tests = store.tests_for_module(path, limit=4)
-        partners = store.cochange_neighbors_for_module(path, limit=4)
+        partners = [] if path == "." else store.cochange_neighbors_for_module(path, limit=4)
     else:
         tests = store.tests_for_file(path, limit=4)
         partners = store.cochange_for_file(path, limit=4)
@@ -122,7 +122,7 @@ def _evidence(store: Store, path: str, symbol, module: str, directory: bool) -> 
     requirements = store.db.execute(
         "SELECT DISTINCT r.id, r.provider, r.external_id, r.title, r.status FROM requirements r"
         " JOIN requirement_links l ON r.id=l.requirement_id"
-        " WHERE (l.file_path=:path AND (:qual='' OR l.symbol_qualname IN ('',:qual)))"
+        " WHERE :path='.' OR (l.file_path=:path AND (:qual='' OR l.symbol_qualname IN ('',:qual)))"
         " OR instr(l.file_path,:path||'/')=1"
         " OR (l.file_path='' AND l.module IN (:module,:path))"
         " ORDER BY r.id DESC LIMIT 3", {"path": path, "qual": qual, "module": module})

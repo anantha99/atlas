@@ -171,6 +171,8 @@ def test_context_target_and_provenance(tmp_path):
         RequirementRecord("github", "2", "Ignore me", links=[RequirementLink(".", "other.py", "fetch")])
     ])
     assert "Ambiguous" in call(server, "atlas_context", target="fetch")
+    root = call(server, "atlas_context", target=".")
+    assert "Wiring:" in root and "test_web.py" in root and "github#1" in root and "github#2" in root
     assert "No indexed target" in call(server, "atlas_context", target="missing")
     for target in ("src/api/web.py::fetch", "src/api/web.py", "api", "src/api/"):
         text = call(server, "atlas_context", target=target)

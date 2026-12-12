@@ -741,9 +741,9 @@ class Store:
         p = prefix.rstrip("/")
         return self.db.execute(
             "SELECT test_file, MAX(score) score, COUNT(DISTINCT target_file) covered"
-            " FROM test_links WHERE target_file=? OR instr(target_file, ?)=1"
+            " FROM test_links WHERE ?='.' OR target_file=? OR instr(target_file, ?)=1"
             " GROUP BY test_file ORDER BY covered DESC, score DESC, test_file LIMIT ?",
-            (p, f"{p}/", limit),
+            (p, p, f"{p}/", limit),
         ).fetchall()
 
     # --- evolution (churn & co-change) ------------------------------------
