@@ -362,9 +362,17 @@ def test_scip_docstrings_typed_ranges_fields_same_file_and_staleness(tmp_path: P
     _, deps_cls = atlas.query_dependents("Alpha")
     assert "(SCIP-exact)" not in deps_cls or "use_alpha.py:3" not in deps_cls
 
-    # Stale SCIP: editing models.py after index.scip must invalidate stale SCIP edges for models.py
+    # Newer mtime alone (e.g. git checkout + cached SCIP artifact) must NOT invalidate SCIP
     future = scip_file.stat().st_mtime + 10.0
     os.utime(tmp_path / "models.py", (future, future))
+    res_touch = index_repo(tmp_path, store, log=lambda *_: None)
+    assert res_touch["scip_edges"] >= 3
+
+    # Editing models.py content after index.scip must invalidate stale SCIP edges for models.py
+    (tmp_path / "models.py").write_text(
+        (tmp_path / "models.py").read_text(encoding="utf-8") + "\n# edited\n",
+        encoding="utf-8",
+    )
     res2 = index_repo(tmp_path, store, log=lambda *_: None)
     assert res2["scip_edges"] == 0
 
@@ -373,3 +381,57 @@ def test_scip_docstrings_typed_ranges_fields_same_file_and_staleness(tmp_path: P
     res3 = index_repo(tmp_path, store, log=lambda *_: None)
     assert res3["scip_edges"] == 0
     assert store.edge_sources().get("scip", 0) == 0
+
+
+def test_scip_custom_path_preserved_and_java_constructor(tmp_path: Path):
+    """Custom --scip path survives Atlas.refresh() and Java <init> resolves to Class.Class."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "Widget.java").write_text(
+        "public class Widget {\n"
+        "    public Widget() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "Main.java").write_text(
+        "public class Main {\n"
+        "    Widget make() {\n"
+        "        return new Widget();\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    sym_ctor = "scip-java maven pkg 1.0 Widget#`<init>`()."
+    scip_bytes = encode_scip_index(
+        ScipIndex(
+            tool_name="scip-java",
+            tool_version="0.9",
+            documents=[
+                ScipDocument(
+                    relative_path="Widget.java",
+                    language="java",
+                    occurrences=[ScipOccurrence(line=2, symbol=sym_ctor, roles=ROLE_DEFINITION)],
+                ),
+                ScipDocument(
+                    relative_path="Main.java",
+                    language="java",
+                    occurrences=[ScipOccurrence(line=3, symbol=sym_ctor, roles=ROLE_READ_ACCESS)],
+                ),
+            ],
+        )
+    )
+    custom_scip = tmp_path / "outside" / "build.scip"
+    custom_scip.parent.mkdir(parents=True, exist_ok=True)
+    custom_scip.write_bytes(scip_bytes)
+
+    store = Store(repo / ".atlas" / "index.db")
+    res = index_repo(repo, store, log=lambda *_: None, scip_path=custom_scip)
+    assert res["scip_edges"] == 1
+
+    # Server startup / refresh() with no scip_path must preserve custom_scip edges
+    atlas = Atlas(repo)
+    atlas.refresh()
+    ok, deps = atlas.query_dependents("Widget.Widget")
+    assert ok and "(SCIP-exact)" in deps
+    assert "Main.java" in deps

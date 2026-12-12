@@ -405,11 +405,11 @@ def ingest_scip(repo: Path, store: Store, scip_path: Path) -> dict[str, int | st
     idx = parse_scip_bytes(raw)
 
     current_hashes = store.file_hashes()
-    prev_hash = store.get_meta("scip_hash", "")
+    prev_hash = store.get_meta("scip_hash") or ""
     prev_file_hashes: dict[str, str] = {}
     if prev_hash == scip_hash:
         try:
-            loaded = json.loads(store.get_meta("scip_file_hashes", "") or "{}")
+            loaded = json.loads(store.get_meta("scip_file_hashes") or "{}")
             if isinstance(loaded, dict):
                 prev_file_hashes = {str(k): str(v) for k, v in loaded.items()}
         except ValueError:

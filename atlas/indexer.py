@@ -275,7 +275,7 @@ def index_repo(
 
     resolved_scip: Path | None = Path(scip_path) if scip_path else find_scip_file(repo)
     if resolved_scip is None and not scip_path:
-        saved_scip = store.get_meta("scip_path", "")
+        saved_scip = store.get_meta("scip_path") or ""
         if saved_scip:
             cand = Path(saved_scip)
             if cand.is_file():
