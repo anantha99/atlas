@@ -8,6 +8,8 @@ with ``source='scip'``. Tree-sitter remains the universal zero-setup fallback.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -387,18 +389,29 @@ def ingest_scip(repo: Path, store: Store, scip_path: Path) -> dict[str, int | st
     Existing tree-sitter edges are preserved as fallback for uncovered symbols.
     """
     scip_path = scip_path.resolve()
-    scip_mtime_ns = scip_path.stat().st_mtime_ns
-    idx = parse_scip_bytes(scip_path.read_bytes())
+    raw = scip_path.read_bytes()
+    scip_hash = hashlib.sha256(raw).hexdigest()
+    idx = parse_scip_bytes(raw)
 
-    indexed_files: set[str] = set()
-    for fpath in store.file_hashes().keys():
-        full = repo / fpath
+    current_hashes = store.file_hashes()
+    prev_hash = store.get_meta("scip_hash", "")
+    prev_file_hashes: dict[str, str] = {}
+    if prev_hash == scip_hash:
         try:
-            if full.stat().st_mtime_ns > scip_mtime_ns:
-                continue  # source file is newer than the SCIP artifact
-        except OSError:
-            continue
-        indexed_files.add(fpath)
+            loaded = json.loads(store.get_meta("scip_file_hashes", "") or "{}")
+            if isinstance(loaded, dict):
+                prev_file_hashes = {str(k): str(v) for k, v in loaded.items()}
+        except ValueError:
+            prev_file_hashes = {}
+
+    if prev_hash == scip_hash and prev_file_hashes:
+        # Same SCIP artifact as last ingest: skip any file whose content changed since then.
+        indexed_files = {
+            fpath for fpath, fhash in current_hashes.items() if prev_file_hashes.get(fpath) == fhash
+        }
+    else:
+        # Newly generated or restored SCIP artifact: trust it for current checkout regardless of mtime.
+        indexed_files = set(current_hashes.keys())
     syms_by_file: dict[str, list[tuple[int, int, str]]] = {}
     for fpath in indexed_files:
         rows = store.file_symbols(fpath)
@@ -498,6 +511,9 @@ def ingest_scip(repo: Path, store: Store, scip_path: Path) -> dict[str, int | st
     edge_count = store.replace_scip_edges(edges_by_file)
     tool_str = f"{idx.tool_name} {idx.tool_version}".strip()
     store.set_meta("scip_path", str(scip_path))
+    if prev_hash != scip_hash or not prev_file_hashes:
+        store.set_meta("scip_hash", scip_hash)
+        store.set_meta("scip_file_hashes", json.dumps(current_hashes, sort_keys=True))
     if tool_str:
         store.set_meta("scip_tool", tool_str)
     return {
