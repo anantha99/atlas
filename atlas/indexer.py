@@ -278,6 +278,10 @@ def index_repo(
     if resolved_scip is not None and resolved_scip.is_file():
         scip_res = ingest_scip(repo, store, resolved_scip)
         scip_edges = int(scip_res["edges"])
+    else:
+        store.replace_scip_edges({})
+        store.set_meta("scip_path", "")
+        store.set_meta("scip_tool", "")
 
     runner, test_cmd = detect_test_runner(repo, config_test_command)
     store.set_meta("test_runner", runner)

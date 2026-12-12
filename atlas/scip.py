@@ -387,9 +387,18 @@ def ingest_scip(repo: Path, store: Store, scip_path: Path) -> dict[str, int | st
     Existing tree-sitter edges are preserved as fallback for uncovered symbols.
     """
     scip_path = scip_path.resolve()
+    scip_mtime_ns = scip_path.stat().st_mtime_ns
     idx = parse_scip_bytes(scip_path.read_bytes())
 
-    indexed_files = set(store.file_hashes().keys())
+    indexed_files: set[str] = set()
+    for fpath in store.file_hashes().keys():
+        full = repo / fpath
+        try:
+            if full.stat().st_mtime_ns > scip_mtime_ns:
+                continue  # source file is newer than the SCIP artifact
+        except OSError:
+            continue
+        indexed_files.add(fpath)
     syms_by_file: dict[str, list[tuple[int, int, str]]] = {}
     for fpath in indexed_files:
         rows = store.file_symbols(fpath)
