@@ -15,25 +15,16 @@ MAX_CONTEXT = 4000
 
 def _resolve(repo: Path, store: Store, target: str, scopes: list[str]):
     path, sep, name = target.partition("::")
+    explicit_path = "/" in path or path == "."
+    if Path(path).is_absolute() or ".." in Path(path).parts:
+        raise ValueError("Use a repository-relative path.")
+    path = Path(path).as_posix()
     if not sep:
-        if Path(path).is_absolute() or ".." in Path(path).parts:
-            raise ValueError("Use a repository-relative path.")
-        path = Path(path).as_posix()
         if store.db.execute("SELECT 1 FROM files WHERE path=?", (path,)).fetchone():
             return path, None, False
         if store.db.execute("SELECT 1 FROM files WHERE instr(path, ?)=1 LIMIT 1", (path + "/",)).fetchone():
             return path, None, True
-        # Documentation and configuration still have team policy and notes.
-        candidate = repo / path
-        try:
-            if candidate.resolve() == candidate:
-                if candidate.is_file():
-                    return path, None, False
-                if candidate.is_dir():
-                    return path, None, True
-        except (OSError, RuntimeError, ValueError):
-            pass
-        if path in scopes:
+        if not explicit_path and path in scopes:
             roots = set()
             for row in store.db.execute("SELECT path FROM files ORDER BY path"):
                 parts = row["path"].split("/")
@@ -50,13 +41,26 @@ def _resolve(repo: Path, store: Store, target: str, scopes: list[str]):
     if sep:
         rows = store.db.execute(
             "SELECT * FROM symbols WHERE file=? AND qualname=? ORDER BY line_start LIMIT 6",
-            (Path(path).as_posix(), name),
+            (path, name),
         ).fetchall()
-    else:
+    elif not explicit_path:
         rows = store.db.execute(
             "SELECT * FROM symbols WHERE name=? OR qualname=? ORDER BY file,line_start LIMIT 6",
             (name, name),
         ).fetchall()
+    else:
+        rows = []
+    if not sep and not rows:
+        # Unindexed paths are a fallback; ./ explicitly selects a root file.
+        candidate = repo / path
+        try:
+            if candidate.resolve() == candidate:
+                if candidate.is_file():
+                    return path, None, False
+                if candidate.is_dir():
+                    return path, None, True
+        except (OSError, RuntimeError, ValueError):
+            pass
     if not rows:
         raise ValueError(f"No indexed target '{target}'. Try atlas_search or an indexed parent directory.")
     if len(rows) > 1:
@@ -129,7 +133,7 @@ def _evidence(store: Store, path: str, symbol, module: str, directory: bool) -> 
 
 def decision_context(repo: Path, store: Store, config: AtlasConfig, notes: list[Note],
                      overlay: Path | None, target: str) -> str:
-    target = target.strip().removeprefix("./").rstrip("/")
+    target = target.strip()
     if not target:
         return "Provide a symbol, file, directory or configured scope."
     try:

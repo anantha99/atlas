@@ -158,7 +158,8 @@ status: active
   boundary, or a configured scope label matching a path segment or file stem.
   Rules load from the overlay then repo, with repo filenames winning.
 - `atlas_context(target)` accepts a symbol, `file::qualname`, file, directory
-  or configured scope. Ambiguous targets require disambiguation. Check each
+  or configured scope. For unindexed files and directories sharing a name
+  with a symbol or scope, use `./name` to select the path. Check each
   file separately for narrower rules. Active `must` rules take precedence over
   `prefer` defaults. Directly reversed options are compared ignoring case;
   conflicting mandatory rules, invalid policy or oversized policy require a

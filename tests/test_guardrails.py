@@ -210,6 +210,19 @@ def test_context_for_non_code_files(tmp_path):
     assert "repository-relative" in call(server, "atlas_context", target="../outside.md")
 
 
+def test_unindexed_paths_do_not_hide_indexed_targets(tmp_path):
+    (tmp_path / "src/api").mkdir(parents=True)
+    (tmp_path / "src/api/web.py").write_text("def run(): pass\n")
+    (tmp_path / "run").write_text("Docs")
+    (tmp_path / "api").mkdir()
+    save(tmp_path, RULE)
+    (tmp_path / ".atlas/config.yaml").write_text("scopes: [api]\n")
+    server = build_server(tmp_path)
+    for target in ("api", "run"):
+        assert "[MUST] client" in call(server, "atlas_context", target=target)
+        assert "No active guardrails" in call(server, "atlas_context", target="./" + target)
+
+
 def test_context_qualified_function_and_method(tmp_path):
     (tmp_path / "mod.py").write_text("def run(): pass\nclass A:\n    def run(self): pass\n")
     server = build_server(tmp_path)
