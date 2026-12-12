@@ -266,3 +266,110 @@ def test_evolution_skips_bulk_commits(tmp_path: Path):
     churn_n, pairs_n = extract_evolution(tmp_path, store, max_files_per_commit=3, min_cochange=2)
     assert churn_n == 6
     assert pairs_n == 0
+
+
+def test_scip_docstrings_typed_ranges_fields_same_file_and_staleness(tmp_path: Path):
+    """Regression tests for SCIP docstrings, typed_range, field attribution, same-file methods, and staleness."""
+    import os
+    from atlas.scip import _encode_field_bytes, _encode_field_str, _encode_field_varint
+
+    # 1. Two classes in ONE file sharing method name `process` + a class field `count`
+    (tmp_path / "models.py").write_text(
+        "class Alpha:\n"
+        "    count = 0\n"
+        "    def process(self):\n"
+        "        return 1\n"
+        "class Beta:\n"
+        "    def process(self):\n"
+        "        return 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "use_alpha.py").write_text(
+        "from models import Alpha\n"
+        "def run_a():\n"
+        "    _ = Alpha.count\n"
+        "    return Alpha().process()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "use_beta.py").write_text(
+        "from models import Beta\n"
+        "def run_b():\n"
+        "    return Beta().process()\n",
+        encoding="utf-8",
+    )
+
+    sym_alpha_cls = "scip-python python m 1.0 models/Alpha#"
+    sym_alpha_cnt = "scip-python python m 1.0 models/Alpha#count."
+    sym_alpha_proc = "scip-python python m 1.0 models/Alpha#process()."
+    sym_beta_proc = "scip-python python m 1.0 models/Beta#process()."
+
+    def _occ_typed(line_1based: int, sym: str, roles: int, multi: bool = False) -> bytes:
+        # Field 8 = SingleLineRange(line=1), Field 9 = MultiLineRange(start_line=1)
+        rbuf = _encode_field_varint(1, line_1based - 1) if line_1based > 1 else b""
+        out = _encode_field_bytes(9 if multi else 8, rbuf) + _encode_field_str(2, sym)
+        if roles:
+            out += _encode_field_varint(3, roles)
+        return out
+
+    # SymbolInformation with field 3 = documentation string (must NOT crash) and field 4 = relationship
+    rel_buf = _encode_field_str(1, sym_alpha_cls) + _encode_field_varint(3, 1)
+    si_buf = (
+        _encode_field_str(1, sym_beta_proc)
+        + _encode_field_str(3, "Process beta items.\nMore docs.")
+        + _encode_field_bytes(4, rel_buf)
+        + _encode_field_str(6, "Beta.process")
+    )
+
+    doc_models = (
+        _encode_field_str(1, "models.py")
+        + _encode_field_bytes(2, _occ_typed(1, sym_alpha_cls, ROLE_DEFINITION))
+        + _encode_field_bytes(2, _occ_typed(2, sym_alpha_cnt, ROLE_DEFINITION))
+        + _encode_field_bytes(2, _occ_typed(3, sym_alpha_proc, ROLE_DEFINITION, multi=True))
+        + _encode_field_bytes(2, _occ_typed(6, sym_beta_proc, ROLE_DEFINITION))
+        + _encode_field_bytes(3, si_buf)
+    )
+    doc_use_a = (
+        _encode_field_str(1, "use_alpha.py")
+        + _encode_field_bytes(2, _occ_typed(3, sym_alpha_cnt, ROLE_READ_ACCESS))
+        + _encode_field_bytes(2, _occ_typed(4, sym_alpha_proc, ROLE_READ_ACCESS))
+    )
+    doc_use_b = (
+        _encode_field_str(1, "use_beta.py")
+        + _encode_field_bytes(2, _occ_typed(3, sym_beta_proc, ROLE_READ_ACCESS, multi=True))
+    )
+    raw_scip = (
+        _encode_field_bytes(2, doc_models)
+        + _encode_field_bytes(2, doc_use_a)
+        + _encode_field_bytes(2, doc_use_b)
+    )
+
+    scip_file = tmp_path / ".atlas" / "index.scip"
+    scip_file.parent.mkdir(parents=True, exist_ok=True)
+    scip_file.write_bytes(raw_scip)
+
+    store = Store(tmp_path / ".atlas" / "index.db")
+    res = index_repo(tmp_path, store, log=lambda *_: None)
+    assert res["scip_edges"] >= 3
+
+    atlas = Atlas(tmp_path)
+    # Same-file qualified lookup must NOT bleed Beta.process into Alpha.process
+    ok_a, deps_a = atlas.query_dependents("Alpha.process")
+    assert ok_a and "(SCIP-exact)" in deps_a
+    assert "use_alpha.py" in deps_a
+    assert "use_beta.py" not in deps_a
+
+    # Field reference `Alpha.count` must NOT be attributed to class `Alpha` as SCIP-exact
+    _, deps_cls = atlas.query_dependents("Alpha")
+    assert "(SCIP-exact)" not in deps_cls or "use_alpha.py:3" not in deps_cls
+
+    # Stale SCIP: editing models.py after index.scip must invalidate stale SCIP edges for models.py
+    future = scip_file.stat().st_mtime + 10.0
+    os.utime(tmp_path / "models.py", (future, future))
+    res2 = index_repo(tmp_path, store, log=lambda *_: None)
+    assert res2["scip_edges"] == 0
+
+    # Removing index.scip clears stored SCIP edges cleanly
+    scip_file.unlink()
+    res3 = index_repo(tmp_path, store, log=lambda *_: None)
+    assert res3["scip_edges"] == 0
+    assert store.edge_sources().get("scip", 0) == 0
