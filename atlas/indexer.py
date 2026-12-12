@@ -273,7 +273,13 @@ def index_repo(
             store.commit()
             log(f"  {changed} files…")
 
-    resolved_scip = Path(scip_path) if scip_path else find_scip_file(repo)
+    resolved_scip: Path | None = Path(scip_path) if scip_path else find_scip_file(repo)
+    if resolved_scip is None and not scip_path:
+        saved_scip = store.get_meta("scip_path", "")
+        if saved_scip:
+            cand = Path(saved_scip)
+            if cand.is_file():
+                resolved_scip = cand
     scip_edges = 0
     if resolved_scip is not None and resolved_scip.is_file():
         scip_res = ingest_scip(repo, store, resolved_scip)
@@ -282,6 +288,8 @@ def index_repo(
         store.replace_scip_edges({})
         store.set_meta("scip_path", "")
         store.set_meta("scip_tool", "")
+        store.set_meta("scip_hash", "")
+        store.set_meta("scip_file_hashes", "")
 
     runner, test_cmd = detect_test_runner(repo, config_test_command)
     store.set_meta("test_runner", runner)
