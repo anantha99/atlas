@@ -645,6 +645,9 @@ def build_server(
             edge_src = atlas.store.edge_sources()
             test_cmd = atlas.store.get_meta("test_command") or ""
             hot = atlas.store.hot_files(limit=5)
+            inv = atlas.store.inventory_stats()
+            sum_stats = atlas.store.summary_stats()
+            repo_sum = atlas.store.get_summary("repo", "repo")
         notes = atlas.notes
         stale = detect_stale_notes(atlas.repo, notes)
         stale_paths = {st.note.path for st in stale}
@@ -660,6 +663,20 @@ def build_server(
             f"Wiring: {wiring_str}",
             f"Open flags: {len(atlas.open_flags)}",
         ]
+        if inv["total"] > 0:
+            out.append(
+                f"Inventory: {inv['total']} tracked ({inv['indexed']} indexed, "
+                f"{inv['unindexed']} non-code, {inv['error']} errors)"
+            )
+        if sum_stats["total"] > 0:
+            out.append(
+                f"Memory summaries: {sum_stats['total']} "
+                f"({sum_stats['current']} current, {sum_stats['stale']} stale)"
+            )
+        if repo_sum is not None:
+            vsha = (repo_sum["verified_commit"] or "?")[:12]
+            badge = f"[STALE; verified {vsha}] " if repo_sum["status"] == "stale" else ""
+            out.append(f"Summary: {badge}{repo_sum['summary']}")
         effective_test_cmd = cfg.test_command or test_cmd
         if effective_test_cmd:
             out.append(f"Test command: {effective_test_cmd}")
@@ -699,6 +716,110 @@ def build_server(
         Use a symbol, file::qualname, file, directory or configured scope."""
         with atlas.lock:
             return decision_context(atlas.repo, atlas.store, atlas.config, atlas.notes, atlas.overlay, target)
+
+    @mcp.tool()
+    def atlas_memory(
+        level: str = "",
+        target: str = "",
+        query: str = "",
+        limit: int = 10,
+    ) -> str:
+        """Navigate or search the 4-level codebase memory (repo -> feature -> file -> symbol).
+        Always reports staleness and last verified commit rather than presenting stale memory as current."""
+        with atlas.lock:
+            if query.strip():
+                rows = atlas.store.search_summaries(query.strip(), level=level.strip(), limit=limit)
+                if not rows:
+                    return f"No memory summaries matching '{query.strip()}'."
+                lines = [f"Memory matches for '{query.strip()}':"]
+                for r in rows:
+                    vsha = (r["verified_commit"] or "?")[:12]
+                    tag = f"STALE (verified {vsha})" if r["status"] == "stale" else f"current ({vsha})"
+                    lines.append(f"- [{r['level']}] {r['target']} [{tag}]: {r['summary'][:220]}")
+                return "\n".join(lines)
+
+            if target.strip():
+                tgt = target.strip()
+                lvl = level.strip()
+                row = None
+                if lvl:
+                    row = atlas.store.get_summary(lvl, tgt)
+                else:
+                    for cand_lvl, cand_tgt in (
+                        ("repo", tgt),
+                        ("feature", tgt if tgt.startswith("feature:") else f"feature:{tgt}"),
+                        ("file", tgt),
+                        ("symbol", tgt),
+                    ):
+                        row = atlas.store.get_summary(cand_lvl, cand_tgt)
+                        if row is not None:
+                            break
+                if row is None:
+                    return f"No memory summary found for '{tgt}'. Run `atlas memory refresh` to populate."
+                vsha = (row["verified_commit"] or "?")[:12]
+                status_line = (
+                    f"STALE (verified {vsha}; {row['stale_reason']})"
+                    if row["status"] == "stale"
+                    else f"current (verified {vsha})"
+                )
+                lines = [
+                    f"[{row['level']}] {row['target']} — {row['title']}",
+                    f"Status: {status_line}",
+                    f"Summary: {row['summary']}",
+                ]
+                if row["unknowns"]:
+                    lines.append(f"Unknowns: {row['unknowns']}")
+                parents = atlas.store.summary_parents(row["level"], row["target"])
+                if parents:
+                    lines.append(
+                        "Parents: " + ", ".join(f"{p['parent_level']}:{p['parent_target']}" for p in parents[:8])
+                    )
+                children = atlas.store.summary_children(row["level"], row["target"])
+                if children:
+                    lines.append(
+                        "Children: " + ", ".join(f"{c['child_level']}:{c['child_target']}" for c in children[:12])
+                    )
+                hist = atlas.store.summary_history(row["level"], row["target"], limit=4)
+                if hist:
+                    lines.append("History:")
+                    for h in hist:
+                        csha = (h["commit_sha"] or "?")[:12]
+                        note = f" ({h['change_note']})" if h["change_note"] else ""
+                        lines.append(f"- {h['recorded_at']} @ {csha}{note}: {h['summary'][:140]}")
+                return "\n".join(lines)
+
+            if level.strip():
+                rows = atlas.store.list_summaries(level=level.strip(), limit=limit)
+                if not rows:
+                    return f"No '{level.strip()}' summaries stored. Run `atlas memory refresh`."
+                lines = [f"Memory summaries ({level.strip()}):"]
+                for r in rows:
+                    vsha = (r["verified_commit"] or "?")[:12]
+                    tag = f"STALE@{vsha}" if r["status"] == "stale" else f"current@{vsha}"
+                    lines.append(f"- {r['target']} [{tag}]: {r['summary'][:200]}")
+                return "\n".join(lines)
+
+            # Default top-down view: repo + features.
+            stats = atlas.store.summary_stats()
+            if stats["total"] == 0:
+                return "No hierarchical memory summaries yet. Run `atlas memory refresh` to build them."
+            lines = [
+                f"Hierarchical memory: {stats['total']} summaries "
+                f"({stats['current']} current, {stats['stale']} stale)"
+            ]
+            repo_row = atlas.store.get_summary("repo", "repo")
+            if repo_row is not None:
+                vsha = (repo_row["verified_commit"] or "?")[:12]
+                badge = f"[STALE@{vsha}] " if repo_row["status"] == "stale" else ""
+                lines.append(f"Repo: {badge}{repo_row['summary']}")
+            feats = atlas.store.list_summaries(level="feature", limit=limit)
+            if feats:
+                lines.append("Features:")
+                for f in feats:
+                    vsha = (f["verified_commit"] or "?")[:12]
+                    badge = f"[STALE@{vsha}] " if f["status"] == "stale" else ""
+                    lines.append(f"- {f['target']}: {badge}{f['summary'][:180]}")
+            return "\n".join(lines)
 
     @mcp.tool()
     def atlas_search(query: str, limit: int = 15) -> str:

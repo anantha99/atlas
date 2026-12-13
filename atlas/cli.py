@@ -16,6 +16,7 @@ from .notes import detect_stale_notes, load_notes
 from .requirements import sync_requirements
 from .server import DB_REL, build_server, main as serve_main
 from .store import Store, open_store
+from .summaries import make_llm_summarizer, refresh_summaries
 
 
 def cmd_index(args: argparse.Namespace) -> None:
@@ -29,6 +30,7 @@ def cmd_index(args: argparse.Namespace) -> None:
         store,
         scip_path=args.scip,
         config_test_command=cfg.test_command,
+        strict=args.strict,
     )
     s = store.stats()
     print(f"{res['indexed']} indexed, {res['unchanged']} unchanged, {res['removed']} removed "
@@ -40,6 +42,14 @@ def cmd_index(args: argparse.Namespace) -> None:
         extra.append(f"{res['test_links']:,} test links")
     if res["cochange_pairs"]:
         extra.append(f"{res['cochange_pairs']:,} co-change pairs")
+    inv = res.get("inventory") or {}
+    if inv.get("total"):
+        extra.append(
+            f"inventory: {inv['total']} tracked ({inv['indexed']} indexed, "
+            f"{inv['unindexed']} non-code, {inv['error']} errors)"
+        )
+    if res.get("stale_summaries"):
+        extra.append(f"{res['stale_summaries']} stale summaries")
     suffix = f" ({', '.join(extra)})" if extra else ""
     print(f"{s['files']} files, {s['loc']:,} loc, {s['symbols']:,} symbols, {s['edges']:,} edges{suffix}")
     print(f"index: {store.path}")
@@ -255,6 +265,70 @@ def cmd_requirements_list(args: argparse.Namespace) -> None:
         )
 
 
+def cmd_memory_refresh(args: argparse.Namespace) -> None:
+    repo = Path(args.repo).resolve()
+    state_root = resolve_state_dir(args.state_dir) or repo
+    cfg = load_config(repo, overlay=args.overlay)
+    store = open_store(state_root, DB_REL)
+    if store.stats()["files"] == 0 or not args.no_index:
+        index_repo(
+            repo,
+            store,
+            log=lambda *_: None,
+            config_test_command=cfg.test_command,
+            strict=args.strict,
+        )
+    summarizer = make_llm_summarizer(model=args.model) if args.llm else None
+    t = time.time()
+    res = refresh_summaries(
+        repo,
+        store,
+        cfg,
+        summarizer=summarizer,
+        force=args.force,
+        include_tests=args.include_tests,
+    )
+    parts = [
+        f"{lvl}={res['by_level'][lvl]['refreshed']}/{res['by_level'][lvl]['refreshed'] + res['by_level'][lvl]['unchanged']}"
+        for lvl in ("symbol", "file", "feature", "repo")
+    ]
+    print(
+        f"Refreshed {res['refreshed']} summary/summaries ({res['unchanged']} unchanged, "
+        f"{res['removed']} removed; {', '.join(parts)}) in {time.time() - t:.1f}s"
+    )
+    print(f"index: {store.path}")
+
+
+def cmd_memory_status(args: argparse.Namespace) -> None:
+    repo = Path(args.repo).resolve()
+    state_root = resolve_state_dir(args.state_dir) or repo
+    store = open_store(state_root, DB_REL)
+    stats = store.summary_stats()
+    inv = store.inventory_stats()
+    print(
+        f"Summaries: {stats['total']} total ({stats['current']} current, {stats['stale']} stale)"
+    )
+    if inv["total"]:
+        print(
+            f"Inventory: {inv['total']} tracked ({inv['indexed']} indexed, "
+            f"{inv['unindexed']} non-code, {inv['error']} errors)"
+        )
+    rows = store.list_summaries(
+        level=args.level or "",
+        status="stale" if args.stale else "",
+        limit=args.limit,
+    )
+    for r in rows:
+        vsha = _sanitize_terminal((r["verified_commit"] or "?")[:12])
+        reason = f" — {_sanitize_terminal(r['stale_reason'])}" if r["status"] == "stale" and r["stale_reason"] else ""
+        print(
+            f"[{_sanitize_terminal(r['status']):<7}] {_sanitize_terminal(r['level']):<7} "
+            f"{_sanitize_terminal(r['target'])} (verified {vsha}{reason})"
+        )
+    if args.strict and (stats["stale"] > 0 or inv["error"] > 0):
+        raise SystemExit(1)
+
+
 def _run_bench(bench_args: list[str]) -> None:
     try:
         from harness.runner import bench_main
@@ -280,6 +354,7 @@ def main(argv: list[str] | None = None) -> None:
     a.add_argument("--scip", default=None, help="optional .scip protobuf index for compiler-exact wiring")
     a.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
     a.add_argument("--state-dir", default=None, help="store index.db outside the repo (keeps unadopted repos clean)")
+    a.add_argument("--strict", action="store_true", help="fail non-zero if any tracked file fails extraction")
     a.set_defaults(fn=cmd_index)
 
     b = sub.add_parser("serve", help="run the MCP server (stdio by default, or --http :PORT)")
@@ -355,6 +430,28 @@ def main(argv: list[str] | None = None) -> None:
     rl.add_argument("--limit", type=int, default=50)
     rl.add_argument("--state-dir", default=None, help="external state directory for index.db")
     rl.set_defaults(fn=cmd_requirements_list)
+
+    m = sub.add_parser("memory", help="build and inspect 4-level hierarchical codebase memory")
+    m_sub = m.add_subparsers(dest="memory_cmd", required=True)
+    mr = m_sub.add_parser("refresh", help="incrementally refresh stale or missing summaries bottom-up")
+    mr.add_argument("repo", nargs="?", default=".")
+    mr.add_argument("--llm", action="store_true", help="use an OpenAI-compatible model for plain-language summaries")
+    mr.add_argument("--model", default=None, help="override model name when --llm is set")
+    mr.add_argument("--force", action="store_true", help="rebuild all summaries even if hashes match")
+    mr.add_argument("--include-tests", action="store_true", help="also summarize test files and test symbols")
+    mr.add_argument("--no-index", action="store_true", help="skip refreshing the code index before summarizing")
+    mr.add_argument("--strict", action="store_true", help="fail non-zero if indexing hits any extraction error")
+    mr.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    mr.add_argument("--state-dir", default=None, help="external state directory for index.db")
+    mr.set_defaults(fn=cmd_memory_refresh)
+    ms = m_sub.add_parser("status", help="show hierarchical summary coverage and staleness")
+    ms.add_argument("repo", nargs="?", default=".")
+    ms.add_argument("--stale", action="store_true", help="list only stale summaries")
+    ms.add_argument("--level", default=None, choices=["symbol", "file", "feature", "repo"])
+    ms.add_argument("--limit", type=int, default=50)
+    ms.add_argument("--strict", action="store_true", help="exit non-zero if any summaries are stale or inventory has errors")
+    ms.add_argument("--state-dir", default=None, help="external state directory for index.db")
+    ms.set_defaults(fn=cmd_memory_status)
 
     sub.add_parser("bench", help="run the 4-arm issue replay benchmark")
 

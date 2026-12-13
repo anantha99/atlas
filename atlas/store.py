@@ -139,6 +139,66 @@ CREATE TABLE IF NOT EXISTS cochange (
 );
 CREATE INDEX IF NOT EXISTS cochange_a ON cochange(file_a);
 CREATE INDEX IF NOT EXISTS cochange_b ON cochange(file_b);
+CREATE TABLE IF NOT EXISTS file_inventory (
+    path TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    status TEXT NOT NULL,
+    hash TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS file_inventory_status ON file_inventory(status);
+CREATE TABLE IF NOT EXISTS summaries (
+    id INTEGER PRIMARY KEY,
+    level TEXT NOT NULL,
+    target TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    verified_commit TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'current',
+    stale_reason TEXT NOT NULL DEFAULT '',
+    citations TEXT NOT NULL DEFAULT '[]',
+    unknowns TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    UNIQUE(level, target)
+);
+CREATE INDEX IF NOT EXISTS summaries_level_status ON summaries(level, status);
+CREATE TABLE IF NOT EXISTS summary_links (
+    parent_level TEXT NOT NULL,
+    parent_target TEXT NOT NULL,
+    child_level TEXT NOT NULL,
+    child_target TEXT NOT NULL,
+    PRIMARY KEY (parent_level, parent_target, child_level, child_target)
+);
+CREATE INDEX IF NOT EXISTS summary_links_child ON summary_links(child_level, child_target);
+CREATE TABLE IF NOT EXISTS summary_history (
+    id INTEGER PRIMARY KEY,
+    level TEXT NOT NULL,
+    target TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    commit_sha TEXT NOT NULL DEFAULT '',
+    change_note TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS summary_history_target ON summary_history(level, target, id);
+CREATE VIRTUAL TABLE IF NOT EXISTS summaries_fts USING fts5(
+    title, summary, target, unknowns, level UNINDEXED,
+    content='summaries', content_rowid='id', tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS summaries_ai AFTER INSERT ON summaries BEGIN
+    INSERT INTO summaries_fts(rowid, title, summary, target, unknowns, level)
+    VALUES (new.id, new.title, new.summary, new.target, new.unknowns, new.level);
+END;
+CREATE TRIGGER IF NOT EXISTS summaries_ad AFTER DELETE ON summaries BEGIN
+    INSERT INTO summaries_fts(summaries_fts, rowid, title, summary, target, unknowns, level)
+    VALUES ('delete', old.id, old.title, old.summary, old.target, old.unknowns, old.level);
+END;
+CREATE TRIGGER IF NOT EXISTS summaries_au AFTER UPDATE ON summaries BEGIN
+    INSERT INTO summaries_fts(summaries_fts, rowid, title, summary, target, unknowns, level)
+    VALUES ('delete', old.id, old.title, old.summary, old.target, old.unknowns, old.level);
+    INSERT INTO summaries_fts(rowid, title, summary, target, unknowns, level)
+    VALUES (new.id, new.title, new.summary, new.target, new.unknowns, new.level);
+END;
 """
 
 
@@ -187,6 +247,30 @@ class CoChange:
     file_b: str
     shared_commits: int
     confidence: float
+
+
+@dataclass
+class InventoryRecord:
+    path: str
+    category: str  # "code" | "config" | "docs" | "migration" | "asset" | "other"
+    status: str  # "indexed" | "unindexed" | "error"
+    hash: str = ""
+    error: str = ""
+
+
+@dataclass
+class SummaryRecord:
+    level: str  # "symbol" | "file" | "feature" | "repo"
+    target: str
+    title: str
+    summary: str
+    content_hash: str
+    verified_commit: str = ""
+    status: str = "current"  # "current" | "stale"
+    stale_reason: str = ""
+    citations: list[str] = field(default_factory=list)
+    unknowns: str = ""
+    updated_at: str = ""
 
 
 @dataclass
@@ -814,3 +898,242 @@ class Store:
             " GROUP BY partner ORDER BY shared_commits DESC, confidence DESC, partner LIMIT ?",
             (p, prefix, p, prefix, p, prefix, p, prefix, limit),
         ).fetchall()
+
+    # --- file inventory (100% tracked-file accounting) --------------------
+    def replace_inventory(self, records: Iterable[InventoryRecord]) -> dict[str, int]:
+        self.db.execute("DELETE FROM file_inventory")
+        rows = [(r.path, r.category, r.status, r.hash, r.error) for r in records]
+        if rows:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO file_inventory(path, category, status, hash, error)"
+                " VALUES (?,?,?,?,?)",
+                rows,
+            )
+        counts: dict[str, int] = {"total": len(rows), "indexed": 0, "unindexed": 0, "error": 0}
+        for _, _, status, _, _ in rows:
+            counts[status] = counts.get(status, 0) + 1
+        return counts
+
+    def inventory_stats(self) -> dict:
+        by_status = {
+            r["status"]: r["c"]
+            for r in self.db.execute(
+                "SELECT status, COUNT(*) c FROM file_inventory GROUP BY status"
+            )
+        }
+        by_category = {
+            r["category"]: r["c"]
+            for r in self.db.execute(
+                "SELECT category, COUNT(*) c FROM file_inventory GROUP BY category ORDER BY c DESC"
+            )
+        }
+        total = sum(by_status.values())
+        return {
+            "total": total,
+            "indexed": by_status.get("indexed", 0),
+            "unindexed": by_status.get("unindexed", 0),
+            "error": by_status.get("error", 0),
+            "by_category": by_category,
+        }
+
+    def inventory_errors(self, limit: int = 50) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT path, category, error FROM file_inventory"
+            " WHERE status='error' ORDER BY path LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    # --- hierarchical summaries & MR staleness ----------------------------
+    def upsert_summary(
+        self,
+        rec: SummaryRecord,
+        *,
+        record_history: bool = True,
+        change_note: str = "",
+    ) -> int:
+        existing = self.db.execute(
+            "SELECT id, summary FROM summaries WHERE level=? AND target=?",
+            (rec.level, rec.target),
+        ).fetchone()
+        citations_json = json.dumps(list(rec.citations), ensure_ascii=False)
+        if existing is not None:
+            row_id = int(existing["id"])
+            changed = existing["summary"] != rec.summary
+            self.db.execute(
+                "UPDATE summaries SET title=?, summary=?, content_hash=?, verified_commit=?,"
+                " status=?, stale_reason=?, citations=?, unknowns=?, updated_at=?"
+                " WHERE id=?",
+                (
+                    rec.title,
+                    rec.summary,
+                    rec.content_hash,
+                    rec.verified_commit,
+                    rec.status,
+                    rec.stale_reason,
+                    citations_json,
+                    rec.unknowns,
+                    rec.updated_at,
+                    row_id,
+                ),
+            )
+        else:
+            changed = True
+            cur = self.db.execute(
+                "INSERT INTO summaries"
+                " (level, target, title, summary, content_hash, verified_commit,"
+                "  status, stale_reason, citations, unknowns, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    rec.level,
+                    rec.target,
+                    rec.title,
+                    rec.summary,
+                    rec.content_hash,
+                    rec.verified_commit,
+                    rec.status,
+                    rec.stale_reason,
+                    citations_json,
+                    rec.unknowns,
+                    rec.updated_at,
+                ),
+            )
+            row_id = int(cur.lastrowid)
+        if record_history and changed:
+            self.db.execute(
+                "INSERT INTO summary_history"
+                " (level, target, summary, commit_sha, change_note, recorded_at)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    rec.level,
+                    rec.target,
+                    rec.summary,
+                    rec.verified_commit,
+                    change_note,
+                    rec.updated_at,
+                ),
+            )
+        return row_id
+
+    def get_summary(self, level: str, target: str) -> sqlite3.Row | None:
+        return self.db.execute(
+            "SELECT * FROM summaries WHERE level=? AND target=?",
+            (level, target),
+        ).fetchone()
+
+    def list_summaries(
+        self,
+        *,
+        level: str = "",
+        status: str = "",
+        limit: int = 100,
+    ) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if level:
+            clauses.append("level=?")
+            params.append(level)
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        return self.db.execute(
+            f"SELECT * FROM summaries{where} ORDER BY level, target LIMIT ?",
+            params,
+        ).fetchall()
+
+    def mark_summary_stale(self, level: str, target: str, reason: str) -> bool:
+        cur = self.db.execute(
+            "UPDATE summaries SET status='stale', stale_reason=?"
+            " WHERE level=? AND target=? AND (status!='stale' OR stale_reason='')",
+            (reason, level, target),
+        )
+        return cur.rowcount > 0
+
+    def delete_summary(self, level: str, target: str) -> None:
+        self.db.execute("DELETE FROM summaries WHERE level=? AND target=?", (level, target))
+        self.db.execute(
+            "DELETE FROM summary_links WHERE (parent_level=? AND parent_target=?)"
+            " OR (child_level=? AND child_target=?)",
+            (level, target, level, target),
+        )
+
+    def replace_summary_links(
+        self,
+        parent_level: str,
+        parent_target: str,
+        children: Iterable[tuple[str, str]],
+    ) -> None:
+        self.db.execute(
+            "DELETE FROM summary_links WHERE parent_level=? AND parent_target=?",
+            (parent_level, parent_target),
+        )
+        unique = list(dict.fromkeys((parent_level, parent_target, cl, ct) for cl, ct in children))
+        if unique:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO summary_links"
+                " (parent_level, parent_target, child_level, child_target)"
+                " VALUES (?,?,?,?)",
+                unique,
+            )
+
+    def summary_parents(self, child_level: str, child_target: str) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT parent_level, parent_target FROM summary_links"
+            " WHERE child_level=? AND child_target=? ORDER BY parent_level, parent_target",
+            (child_level, child_target),
+        ).fetchall()
+
+    def summary_children(self, parent_level: str, parent_target: str) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT child_level, child_target FROM summary_links"
+            " WHERE parent_level=? AND parent_target=? ORDER BY child_level, child_target",
+            (parent_level, parent_target),
+        ).fetchall()
+
+    def summary_history(self, level: str, target: str, limit: int = 10) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM summary_history WHERE level=? AND target=?"
+            " ORDER BY id DESC LIMIT ?",
+            (level, target, limit),
+        ).fetchall()
+
+    def search_summaries(self, query: str, *, level: str = "", limit: int = 15) -> list[sqlite3.Row]:
+        terms = [t for t in query.replace('"', " ").split() if t]
+        if not terms:
+            return []
+        fts = " ".join(f'"{t}"*' for t in terms)
+        if level:
+            return self.db.execute(
+                "SELECT s.* FROM summaries_fts f JOIN summaries s ON s.id=f.rowid"
+                " WHERE summaries_fts MATCH ? AND s.level=?"
+                " ORDER BY bm25(summaries_fts) LIMIT ?",
+                (fts, level, limit),
+            ).fetchall()
+        return self.db.execute(
+            "SELECT s.* FROM summaries_fts f JOIN summaries s ON s.id=f.rowid"
+            " WHERE summaries_fts MATCH ?"
+            " ORDER BY bm25(summaries_fts) LIMIT ?",
+            (fts, limit),
+        ).fetchall()
+
+    def summary_stats(self) -> dict:
+        rows = self.db.execute(
+            "SELECT level, status, COUNT(*) c FROM summaries GROUP BY level, status"
+        ).fetchall()
+        by_level: dict[str, dict[str, int]] = {}
+        current = 0
+        stale = 0
+        for r in rows:
+            lvl = by_level.setdefault(r["level"], {"current": 0, "stale": 0})
+            lvl[r["status"]] = lvl.get(r["status"], 0) + r["c"]
+            if r["status"] == "stale":
+                stale += r["c"]
+            else:
+                current += r["c"]
+        return {
+            "total": current + stale,
+            "current": current,
+            "stale": stale,
+            "by_level": by_level,
+        }

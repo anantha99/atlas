@@ -93,6 +93,35 @@ def _policy(rules: dict[str, Guardrail], path: str, scopes: list[str]) -> list[s
 def _evidence(store: Store, path: str, symbol, module: str, directory: bool) -> list[str]:
     qual = symbol["qualname"] if symbol else ""
     lines = []
+    sum_row = (
+        store.get_summary("symbol", f"{path}::{qual}")
+        if symbol
+        else (None if directory else store.get_summary("file", path))
+    )
+    if sum_row is not None:
+        vsha = (sum_row["verified_commit"] or "?")[:12]
+        if sum_row["status"] == "stale":
+            reason = f" — {sum_row['stale_reason']}" if sum_row["stale_reason"] else ""
+            lines.append(f"Summary [STALE; verified {vsha}{reason}]: {sum_row['summary'][:260]}")
+        else:
+            lines.append(f"Summary: {sum_row['summary'][:260]}")
+        if sum_row["unknowns"]:
+            lines.append(f"Unknowns: {sum_row['unknowns'][:180]}")
+    if not directory:
+        feat_parents = [
+            p["parent_target"]
+            for p in store.summary_parents("file", path)
+            if p["parent_level"] == "feature"
+        ]
+        if feat_parents:
+            labels = []
+            for ft in feat_parents[:4]:
+                frow = store.get_summary("feature", ft)
+                name = (frow["title"] if frow else ft.removeprefix("feature:"))
+                if frow and frow["status"] == "stale":
+                    name += " [STALE]"
+                labels.append(name)
+            lines.append("Features: " + ", ".join(labels))
     if symbol:
         deps = store.dependents(qual, 4, target_files=[path], target_qualnames=[qual])
         if deps:
