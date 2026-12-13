@@ -24,7 +24,17 @@ def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
     }
     prod_files = {p for p in store.file_hashes() if not is_test_file(p)}
 
-    # Build symbol -> file lookup so tree-sitter edges (which lack dst_file) also resolve dependents.
+    # Build module -> file and symbol -> file lookups so tree-sitter edges (which lack dst_file)
+    # resolve explicit imports and unambiguous calls without false positives from shared names.
+    mod_to_files: dict[str, set[str]] = {}
+    for f in prod_files:
+        stem = f.rsplit(".", 1)[0]
+        if stem.endswith("/__init__"):
+            stem = stem[:-9]
+        parts = [p for p in stem.split("/") if p]
+        for i in range(len(parts)):
+            mod_to_files.setdefault(".".join(parts[i:]), set()).add(f)
+
     sym_to_files: dict[str, set[str]] = {}
     for r in store.db.execute("SELECT file, name, qualname FROM symbols").fetchall():
         f = r["file"]
@@ -43,10 +53,23 @@ def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
                 dependents_by_file.setdefault(dst_file, set()).add(src)
             continue
         dst = r["dst"]
+        # 1. Try explicit module/package prefix resolution first (e.g. "billing.process" -> "billing.py").
+        clean = dst.lstrip("./").replace("/", ".")
+        segs = [s for s in clean.split(".") if s]
+        matched_mod = False
+        for end in range(len(segs), 0, -1):
+            mtargets = mod_to_files.get(".".join(segs[:end]))
+            if mtargets:
+                matched_mod = True
+                if src not in mtargets and len(mtargets) == 1:
+                    dependents_by_file.setdefault(next(iter(mtargets)), set()).add(src)
+                break
+        if matched_mod:
+            continue
+        # 2. Fall back to unambiguous symbol resolution.
         targets = sym_to_files.get(dst) or sym_to_files.get(dst.rsplit(".", 1)[-1])
         if targets and src not in targets and len(targets) == 1:
-            tf = next(iter(targets))
-            dependents_by_file.setdefault(tf, set()).add(src)
+            dependents_by_file.setdefault(next(iter(targets)), set()).add(src)
 
     cochange_deg: dict[str, int] = {}
     for r in store.db.execute("SELECT file_a, file_b FROM cochange").fetchall():

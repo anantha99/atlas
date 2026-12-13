@@ -335,3 +335,22 @@ def test_rank_hot_files_ignores_self_calls_with_same_name(tmp_path: Path):
     assert ranked["alpha.py"]["dependents"] == 0
 
 
+def test_rank_hot_files_resolves_explicit_module_import_with_shared_symbol_name(tmp_path: Path):
+    from atlas.onboard import rank_hot_files
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "billing.py").write_text("def process():\n    return 'bill'\n")
+    (repo / "other.py").write_text("def process():\n    return 'other'\n")
+    (repo / "api.py").write_text("from billing import process\n\ndef handle():\n    return process()\n")
+    _commit_all(repo, "init")
+
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    ranked = {r["path"]: r for r in rank_hot_files(store, limit=10)}
+    assert ranked["billing.py"]["dependents"] == 1
+    assert ranked["other.py"]["dependents"] == 0
+
+
+
