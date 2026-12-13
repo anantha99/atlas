@@ -283,20 +283,25 @@ def make_llm_summarizer(
     """Optional OpenAI-compatible summarizer for richer plain-language explanations."""
     from openai import OpenAI
 
-    key = (
-        api_key
-        or os.environ.get("ATLAS_SUMMARY_API_KEY")
-        or os.environ.get("OPENROUTER_API_KEY")
-        or os.environ.get("OPENAI_API_KEY")
-        or ""
-    )
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY") or ""
+    if api_key:
+        key, use_openrouter = api_key, False
+    elif os.environ.get("ATLAS_SUMMARY_API_KEY"):
+        key, use_openrouter = os.environ["ATLAS_SUMMARY_API_KEY"], False
+    elif openrouter_key:
+        key, use_openrouter = openrouter_key, True
+    elif os.environ.get("OPENAI_API_KEY"):
+        key, use_openrouter = os.environ["OPENAI_API_KEY"], False
+    else:
+        key, use_openrouter = "", False
+
     if not key:
         raise RuntimeError(
             "No API key found for --llm summary refresh "
             "(set ATLAS_SUMMARY_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY)."
         )
     url = base_url or os.environ.get("ATLAS_SUMMARY_BASE_URL") or (
-        "https://openrouter.ai/api/v1" if os.environ.get("OPENROUTER_API_KEY") else None
+        "https://openrouter.ai/api/v1" if use_openrouter else None
     )
     mdl = model or os.environ.get("ATLAS_SUMMARY_MODEL") or "deepseek/deepseek-v4-pro-0813"
     client = OpenAI(api_key=key, base_url=url) if url else OpenAI(api_key=key)

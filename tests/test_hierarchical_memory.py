@@ -268,3 +268,33 @@ def test_citation_validation_and_deleted_file_cleanup(tmp_path: Path):
     assert store.get_summary("file", "b.py") is None
     assert store.get_summary("symbol", "b.py::gone") is None
 
+
+def test_llm_summarizer_does_not_route_summary_key_to_openrouter(monkeypatch: pytest.MonkeyPatch):
+    import sys
+    import types
+
+    from atlas.summaries import make_llm_summarizer
+
+    captured: dict[str, object] = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    fake_openai = types.SimpleNamespace(OpenAI=_FakeOpenAI)
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.setenv("ATLAS_SUMMARY_API_KEY", "summary-only-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
+    monkeypatch.delenv("ATLAS_SUMMARY_BASE_URL", raising=False)
+
+    make_llm_summarizer()
+    assert captured["api_key"] == "summary-only-key"
+    assert "base_url" not in captured
+
+    captured.clear()
+    monkeypatch.delenv("ATLAS_SUMMARY_API_KEY", raising=False)
+    make_llm_summarizer()
+    assert captured["api_key"] == "openrouter-key"
+    assert captured["base_url"] == "https://openrouter.ai/api/v1"
+
+
