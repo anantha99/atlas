@@ -272,6 +272,12 @@ def hybrid_search_summaries(
         if stats["by_model"]:
             if LOCAL_MODEL_NAME in stats["by_model"]:
                 emb = make_local_embedder()
+            else:
+                stored_model = max(stats["by_model"].items(), key=lambda kv: kv[1])[0]
+                try:
+                    emb = make_api_embedder(model=stored_model)
+                except (RuntimeError, ImportError):
+                    emb = None
 
     vec_hits: list[tuple[float, str, str]] = []
     if emb is not None:

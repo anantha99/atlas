@@ -185,3 +185,39 @@ def test_onboard_refuses_symlinked_guardrails_dir(tmp_path: Path):
         onboard_repo(repo, store, write_proposals=True)
     assert list(outside.iterdir()) == []
 
+
+def test_hybrid_search_auto_selects_stored_api_embedding_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from atlas.vectors import Embedder
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "billing.py").write_text(
+        'def acquire_lock():\n    """Guard payment idempotency."""\n    return True\n'
+    )
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    api_emb = Embedder(
+        model="custom-embed-v1",
+        dims=4,
+        embed_batch=lambda texts: [[1.0, 0.0, 0.0, 0.0] for _ in texts],
+    )
+    refresh_summaries(repo, store, cfg, embedder=api_emb)
+
+    called_models: list[str] = []
+
+    def _fake_make_api(*, model=None, base_url=None, api_key=None):
+        called_models.append(model)
+        return api_emb
+
+    monkeypatch.setattr("atlas.vectors.make_api_embedder", _fake_make_api)
+    hits = hybrid_search_summaries(store, "unrelated conceptual phrase", limit=5)
+    assert called_models == ["custom-embed-v1"]
+    assert hits and "vector" in hits[0]["match_sources"]
+
+
