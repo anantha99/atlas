@@ -329,4 +329,33 @@ def test_preceding_doc_comment_edit_invalidates_symbol_summary(tmp_path: Path):
     assert "Updated doc comment" in store.get_summary("symbol", "Greeter.java::Greeter.greet")["summary"]
 
 
+def test_no_index_refresh_does_not_pin_old_summary_to_new_code(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "svc.py").write_text('def work():\n    """Old behavior."""\n    return 1\n')
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    refresh_summaries(repo, store, cfg)
+    assert "Old behavior" in store.get_summary("symbol", "svc.py::work")["summary"]
+
+    # Edit file on disk WITHOUT re-indexing, then run refresh_summaries (simulates --no-index).
+    (repo / "svc.py").write_text('def work():\n    """New behavior."""\n    return 2\n')
+    res_no_idx = refresh_summaries(repo, store, cfg)
+    assert res_no_idx["stale_remaining"] >= 3
+    assert store.get_summary("symbol", "svc.py::work")["status"] == "stale"
+    assert store.get_summary("file", "svc.py")["status"] == "stale"
+    assert store.get_summary("repo", "repo")["status"] == "stale"
+
+    # A subsequent full index + refresh must pick up the new behavior and become current.
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    res_full = refresh_summaries(repo, store, cfg)
+    assert res_full["stale_remaining"] == 0
+    assert "New behavior" in store.get_summary("symbol", "svc.py::work")["summary"]
+
+
+
 

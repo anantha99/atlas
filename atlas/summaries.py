@@ -32,6 +32,22 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _file_sha1(path: Path) -> str:
+    try:
+        return hashlib.sha1(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _unindexed_edited_files(repo: Path, file_hashes: dict[str, str]) -> set[str]:
+    """Files whose working-tree bytes diverge from the last indexed hash."""
+    dirty: set[str] = set()
+    for fpath, idx_hash in file_hashes.items():
+        if _file_sha1(repo / fpath) != idx_hash:
+            dirty.add(fpath)
+    return dirty
+
+
 def symbol_target(file_path: str, qualname: str) -> str:
     return f"{file_path}::{qualname}"
 
@@ -117,6 +133,7 @@ def propagate_staleness(repo: Path, store: Store) -> int:
     """
     repo = repo.resolve()
     file_hashes = store.file_hashes()
+    dirty_files = _unindexed_edited_files(repo, file_hashes)
     symbol_rows = store.db.execute(
         "SELECT file, qualname, line_start, line_end, doc, signature FROM symbols"
     ).fetchall()
@@ -150,6 +167,9 @@ def propagate_staleness(repo: Path, store: Store) -> int:
             _enqueue("symbol", target, "symbol removed")
             continue
         fpath, ls, le, doc, sig = info
+        if fpath in dirty_files:
+            _enqueue("symbol", target, "index behind working tree; re-index required")
+            continue
         now_hash = compute_symbol_hash(repo, fpath, ls, le, doc=doc, signature=sig)
         if now_hash != row["content_hash"]:
             _enqueue("symbol", target, "symbol source changed")
@@ -164,6 +184,9 @@ def propagate_staleness(repo: Path, store: Store) -> int:
         cur_hash = file_hashes.get(target)
         if cur_hash is None:
             _enqueue("file", target, "file removed")
+            continue
+        if target in dirty_files:
+            _enqueue("file", target, "index behind working tree; re-index required")
             continue
         # File summary content_hash starts with file hash prefix or matches rollup.
         stored_file_hash = row["content_hash"].split(":", 1)[0]
@@ -404,6 +427,7 @@ def refresh_summaries(
     removed = {"symbol": 0, "file": 0, "feature": 0, "repo": 0}
 
     file_hashes = store.file_hashes()
+    unverified_files = _unindexed_edited_files(repo, file_hashes)
     target_files = sorted(
         p for p in file_hashes if include_tests or not is_test_file(p)
     )
@@ -422,6 +446,12 @@ def refresh_summaries(
             seen_qual.add(qual)
             t = symbol_target(fpath, qual)
             live_symbol_targets.add(t)
+            if fpath in unverified_files:
+                existing = store.get_summary("symbol", t)
+                file_to_symbol_hashes[fpath].append((t, existing["content_hash"] if existing else ""))
+                if existing is not None:
+                    store.mark_summary_stale("symbol", t, "index behind working tree; re-index required")
+                continue
             shash = compute_symbol_hash(
                 repo,
                 fpath,
@@ -490,6 +520,10 @@ def refresh_summaries(
         rollup = f"{file_hashes[fpath]}:{compute_rollup_hash(child_pairs)}"
         file_summary_hashes[fpath] = rollup
         store.replace_summary_links("file", fpath, [("symbol", t) for t, _ in child_pairs])
+        if fpath in unverified_files:
+            if store.get_summary("file", fpath) is not None:
+                store.mark_summary_stale("file", fpath, "index behind working tree; re-index required")
+            continue
         existing = store.get_summary("file", fpath)
         if (
             not force
@@ -541,10 +575,16 @@ def refresh_summaries(
     # 3. FEATURE LEVEL -----------------------------------------------------
     feature_groups = _group_features(store, target_files, scopes)
     feature_summary_hashes: dict[str, str] = {}
+    unverified_features: set[str] = set()
     for slug, members in feature_groups.items():
         rollup = compute_rollup_hash([(p, file_summary_hashes[p]) for p in members])
         feature_summary_hashes[slug] = rollup
         store.replace_summary_links("feature", slug, [("file", p) for p in members])
+        if any(p in unverified_files for p in members):
+            unverified_features.add(slug)
+            if store.get_summary("feature", slug) is not None:
+                store.mark_summary_stale("feature", slug, "member file not verified in index")
+            continue
         existing = store.get_summary("feature", slug)
         if (
             not force
@@ -601,7 +641,10 @@ def refresh_summaries(
     repo_rollup = compute_rollup_hash(feature_summary_hashes.items())
     store.replace_summary_links("repo", "repo", [("feature", s) for s in sorted(live_features)])
     existing_repo = store.get_summary("repo", "repo")
-    if (
+    if unverified_files & target_file_set:
+        if existing_repo is not None:
+            store.mark_summary_stale("repo", "repo", "indexed files not verified")
+    elif (
         not force
         and existing_repo is not None
         and existing_repo["status"] == "current"
