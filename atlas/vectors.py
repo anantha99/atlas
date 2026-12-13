@@ -287,20 +287,24 @@ def hybrid_search_summaries(
     if emb is not None:
         vec_rows = store.list_vectors(kind="summary", level=level, model=emb.model)
         if vec_rows:
-            current_hashes = {
-                (r["level"], r["target"]): _text_hash(_summary_embed_text(r))
-                for r in store.list_summaries(level=level, limit=100000)
-            }
-            q_vec = emb.embed(q)
-            for vr in vec_rows:
-                expected_hash = current_hashes.get((vr["level"], vr["target"]))
-                if expected_hash is None or vr["text_hash"] != expected_hash:
-                    continue
-                sim = cosine_similarity(q_vec, unpack_vector(vr["vector"]))
-                if sim >= min_cosine:
-                    vec_hits.append((sim, vr["level"], vr["target"]))
-            vec_hits.sort(key=lambda x: x[0], reverse=True)
-            vec_hits = vec_hits[:pool]
+            try:
+                q_vec = emb.embed(q)
+            except Exception:
+                q_vec = None
+            if q_vec is not None:
+                current_hashes = {
+                    (r["level"], r["target"]): _text_hash(_summary_embed_text(r))
+                    for r in store.list_summaries(level=level, limit=100000)
+                }
+                for vr in vec_rows:
+                    expected_hash = current_hashes.get((vr["level"], vr["target"]))
+                    if expected_hash is None or vr["text_hash"] != expected_hash:
+                        continue
+                    sim = cosine_similarity(q_vec, unpack_vector(vr["vector"]))
+                    if sim >= min_cosine:
+                        vec_hits.append((sim, vr["level"], vr["target"]))
+                vec_hits.sort(key=lambda x: x[0], reverse=True)
+                vec_hits = vec_hits[:pool]
 
     rrf_k = 60.0
     scores: dict[tuple[str, str], float] = {}

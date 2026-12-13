@@ -293,6 +293,26 @@ def test_rank_hot_files_counts_unique_dependents_without_scip(tmp_path: Path):
     assert ranked["leaf.py"]["dependents"] == 0
 
 
+def test_hybrid_search_falls_back_to_fts_on_embed_error(tmp_path: Path):
+    from atlas.vectors import Embedder
 
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "svc.py").write_text(
+        'def settle():\n    """Settle ledger invoices cleanly."""\n    return 1\n'
+    )
+    _commit_all(repo, "init")
 
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    refresh_summaries(repo, store, cfg, index_vectors=True)
+
+    def _boom(_texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("provider 429 rate limit")
+
+    broken = Embedder(model="local-ngram-256", dims=256, embed_batch=_boom)
+    hits = hybrid_search_summaries(store, "invoices", embedder=broken)
+    assert any(h["target"] == "svc.py::settle" and h["match_sources"] == ["fts"] for h in hits)
 
