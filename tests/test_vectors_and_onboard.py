@@ -1,0 +1,168 @@
+"""Tests for Phase 2: optional local vector recall, brownfield onboarding, and MR auto-refresh."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from atlas.cli import main as cli_main
+from atlas.config import load_config
+from atlas.guardrails import load_guardrails
+from atlas.indexer import index_repo
+from atlas.onboard import discover_config_guardrails, onboard_repo
+from atlas.server import Atlas, DB_REL, build_server
+from atlas.store import open_store
+from atlas.summaries import refresh_summaries
+from atlas.vectors import hybrid_search_summaries, index_memory_vectors, make_api_embedder
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def _init_git_repo(repo: Path) -> None:
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+
+
+def _commit_all(repo: Path, msg: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _tool_text(server, tool: str, kwargs: dict) -> str:
+    result = asyncio.run(server.call_tool(tool, kwargs))
+    items = getattr(result, "content", result)
+    return "\n".join(getattr(item, "text", str(item)) for item in items)
+
+
+def test_local_vector_recall_and_rrf_fusion(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "billing.py").write_text(
+        'def acquire_idempotency_lock(key: str) -> bool:\n'
+        '    """Prevent duplicate card charges on payment retries."""\n'
+        '    return bool(key)\n'
+    )
+    (repo / "auth.py").write_text(
+        'def verify_password(pwd: str) -> bool:\n'
+        '    """Check hashed user password."""\n'
+        '    return len(pwd) >= 8\n'
+    )
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    res = refresh_summaries(repo, store, cfg)
+    assert res["vectors"]["embedded"] > 0
+
+    # Morphological/conceptual query ("idempotent charging") doesn't match FTS5 exact prefix,
+    # so vector recall surfaces acquire_idempotency_lock.
+    assert store.search_summaries("idempotent charging") == []
+    hits = hybrid_search_summaries(store, "idempotent charging", limit=5)
+    assert hits
+    assert hits[0]["target"] == "billing.py::acquire_idempotency_lock"
+    assert "vector" in hits[0]["match_sources"]
+
+    # Second vector indexing pass is incremental (0 re-embedded).
+    v2 = index_memory_vectors(store)
+    assert v2["embedded"] == 0
+    assert v2["unchanged"] > 0
+
+    # Stale summaries still report stale status through hybrid search and atlas_memory.
+    (repo / "billing.py").write_text(
+        'def acquire_idempotency_lock(key: str) -> bool:\n'
+        '    """Prevent duplicate card charges on payment retries with TTL."""\n'
+        '    return len(key) > 3\n'
+    )
+    _commit_all(repo, "edit billing")
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    server = build_server(repo)
+    out = _tool_text(server, "atlas_memory", {"query": "idempotent charging"})
+    assert "STALE" in out
+    assert "billing.py::acquire_idempotency_lock" in out
+
+
+def test_api_embedder_provider_routing(monkeypatch: pytest.MonkeyPatch):
+    captured: dict[str, object] = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_FakeOpenAI))
+    monkeypatch.setenv("ATLAS_EMBED_API_KEY", "embed-only-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.delenv("ATLAS_EMBED_BASE_URL", raising=False)
+
+    make_api_embedder()
+    assert captured["api_key"] == "embed-only-key"
+    assert "base_url" not in captured
+
+    captured.clear()
+    monkeypatch.delenv("ATLAS_EMBED_API_KEY", raising=False)
+    monkeypatch.delenv("ATLAS_SUMMARY_API_KEY", raising=False)
+    make_api_embedder()
+    assert captured["api_key"] == "or-key"
+    assert captured["base_url"] == "https://openrouter.ai/api/v1"
+
+
+def test_brownfield_onboard_and_proposed_only_guardrails(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "pyproject.toml").write_text(
+        "[tool.ruff.lint.isort]\nforce-single-line = true\n\n[tool.mypy]\nstrict = true\n"
+    )
+    (repo / ".pre-commit-config.yaml").write_text("repos:\n  - repo: https://github.com/astral-sh/ruff-pre-commit\n")
+    (repo / "CONTRIBUTING.md").write_text("Please format your code with Black before opening a PR.\n")
+    (repo / "core.py").write_text('def handle():\n    """Main handler."""\n    return 1\n')
+    _commit_all(repo, "init")
+
+    discovered = dict(discover_config_guardrails(repo))
+    assert "proposed-ruff-linter.yaml" in discovered
+    assert "proposed-single-line-imports.yaml" in discovered
+    assert "proposed-mypy-strict.yaml" in discovered
+    assert "proposed-formatter-conflict.yaml" in discovered
+    assert all(r.status == "proposed" for r in discovered.values())
+
+    cli_main(["memory", "onboard", "--strict", "--write-proposals", str(repo)])
+    out = capsys.readouterr().out
+    assert "Onboarded" in out
+    assert "proposed guardrail(s) discovered" in out
+
+    # Verify every written guardrail is strictly proposed, never silently active.
+    loaded = load_guardrails(repo)
+    assert len(loaded) == 4
+    assert all(rule.status == "proposed" for rule in loaded.values())
+
+
+def test_mr_auto_refresh_memory_on_atlas_refresh(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "app.py").write_text('def greet():\n    """Say hi."""\n    return "hi"\n')
+    _commit_all(repo, "init")
+
+    atlas = Atlas(repo, auto_refresh_memory=True)
+    res1 = atlas.refresh()
+    assert res1["stale_summaries"] == 0
+    assert res1.get("memory_refreshed", 0) >= 3
+    assert "Say hi" in atlas.store.get_summary("symbol", "app.py::greet")["summary"]
+
+    # Simulate merged MR changing greet(): refresh() must auto-sync summaries back to 0 stale.
+    (repo / "app.py").write_text('def greet():\n    """Say hello world."""\n    return "hello"\n')
+    _commit_all(repo, "MR: update greet")
+    res2 = atlas.refresh()
+    assert res2["stale_summaries"] == 0
+    assert res2.get("memory_refreshed", 0) >= 3
+    assert "Say hello world" in atlas.store.get_summary("symbol", "app.py::greet")["summary"]

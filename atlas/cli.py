@@ -13,10 +13,12 @@ from .curator import format_pr_body, run_curate
 from .flags import load_flags
 from .indexer import index_repo
 from .notes import detect_stale_notes, load_notes
+from .onboard import onboard_repo
 from .requirements import sync_requirements
 from .server import DB_REL, build_server, main as serve_main
 from .store import Store, open_store
 from .summaries import make_llm_summarizer, refresh_summaries
+from .vectors import make_api_embedder
 
 
 def cmd_index(args: argparse.Namespace) -> None:
@@ -279,12 +281,17 @@ def cmd_memory_refresh(args: argparse.Namespace) -> None:
             strict=args.strict,
         )
     summarizer = make_llm_summarizer(model=args.model) if args.llm else None
+    embedder = make_api_embedder(model=args.embed_model) if args.embed_api else None
+    notes = load_notes(repo, overlay=args.overlay)
     t = time.time()
     res = refresh_summaries(
         repo,
         store,
         cfg,
         summarizer=summarizer,
+        embedder=embedder,
+        index_vectors=not args.no_vectors,
+        notes=notes,
         force=args.force,
         include_tests=args.include_tests,
     )
@@ -292,10 +299,47 @@ def cmd_memory_refresh(args: argparse.Namespace) -> None:
         f"{lvl}={res['by_level'][lvl]['refreshed']}/{res['by_level'][lvl]['refreshed'] + res['by_level'][lvl]['unchanged']}"
         for lvl in ("symbol", "file", "feature", "repo")
     ]
+    vec = res.get("vectors") or {}
+    vec_str = f"; vectors={vec.get('embedded', 0)} embedded ({vec.get('model', '')})" if vec else ""
     print(
         f"Refreshed {res['refreshed']} summary/summaries ({res['unchanged']} unchanged, "
-        f"{res['removed']} removed; {', '.join(parts)}) in {time.time() - t:.1f}s"
+        f"{res['removed']} removed; {', '.join(parts)}{vec_str}) in {time.time() - t:.1f}s"
     )
+    print(f"index: {store.path}")
+
+
+def cmd_memory_onboard(args: argparse.Namespace) -> None:
+    repo = Path(args.repo).resolve()
+    state_root = resolve_state_dir(args.state_dir) or repo
+    cfg = load_config(repo, overlay=args.overlay)
+    store = open_store(state_root, DB_REL)
+    summarizer = make_llm_summarizer(model=args.model) if args.llm else None
+    embedder = make_api_embedder(model=args.embed_model) if args.embed_api else None
+    t = time.time()
+    res = onboard_repo(
+        repo,
+        store,
+        cfg,
+        summarizer=summarizer,
+        embedder=embedder,
+        overlay=args.overlay,
+        strict=args.strict,
+        include_tests=args.include_tests,
+        write_proposals=args.write_proposals,
+        proposal_root=state_root if args.state_dir else repo,
+    )
+    inv = res["index"].get("inventory") or {}
+    mem = res["memory"]
+    print(
+        f"Onboarded {repo.name} in {time.time() - t:.1f}s: "
+        f"{inv.get('total', 0)} tracked files ({inv.get('indexed', 0)} indexed, {inv.get('error', 0)} errors), "
+        f"{mem['refreshed']} summaries refreshed, {len(res['discovered_guardrails'])} proposed guardrail(s) discovered."
+    )
+    if res["hot_files"]:
+        top = ", ".join(h["path"] for h in res["hot_files"][:5])
+        print(f"Hot files: {top}")
+    if res["written_proposals"]:
+        print("Written proposals (status: proposed): " + ", ".join(res["written_proposals"]))
     print(f"index: {store.path}")
 
 
@@ -305,9 +349,13 @@ def cmd_memory_status(args: argparse.Namespace) -> None:
     store = open_store(state_root, DB_REL)
     stats = store.summary_stats()
     inv = store.inventory_stats()
+    vstats = store.vector_stats()
     print(
         f"Summaries: {stats['total']} total ({stats['current']} current, {stats['stale']} stale)"
     )
+    if vstats["total"]:
+        models = ", ".join(f"{m} ({c})" for m, c in sorted(vstats["by_model"].items()))
+        print(f"Vectors: {vstats['total']} ({models})")
     if inv["total"]:
         print(
             f"Inventory: {inv['total']} tracked ({inv['indexed']} indexed, "
@@ -437,6 +485,9 @@ def main(argv: list[str] | None = None) -> None:
     mr.add_argument("repo", nargs="?", default=".")
     mr.add_argument("--llm", action="store_true", help="use an OpenAI-compatible model for plain-language summaries")
     mr.add_argument("--model", default=None, help="override model name when --llm is set")
+    mr.add_argument("--embed-api", action="store_true", help="use an OpenAI-compatible embeddings API instead of local vectors")
+    mr.add_argument("--embed-model", default=None, help="override embedding model name when --embed-api is set")
+    mr.add_argument("--no-vectors", action="store_true", help="skip indexing vector recall embeddings")
     mr.add_argument("--force", action="store_true", help="rebuild all summaries even if hashes match")
     mr.add_argument("--include-tests", action="store_true", help="also summarize test files and test symbols")
     mr.add_argument("--no-index", action="store_true", help="skip refreshing the code index before summarizing")
@@ -444,6 +495,18 @@ def main(argv: list[str] | None = None) -> None:
     mr.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
     mr.add_argument("--state-dir", default=None, help="external state directory for index.db")
     mr.set_defaults(fn=cmd_memory_refresh)
+    mo = m_sub.add_parser("onboard", help="brownfield onboarding: scan, rank hot spots, build memory + vectors, and discover proposed guardrails")
+    mo.add_argument("repo", nargs="?", default=".")
+    mo.add_argument("--llm", action="store_true", help="use an OpenAI-compatible model for plain-language summaries")
+    mo.add_argument("--model", default=None, help="override model name when --llm is set")
+    mo.add_argument("--embed-api", action="store_true", help="use an OpenAI-compatible embeddings API instead of local vectors")
+    mo.add_argument("--embed-model", default=None, help="override embedding model name when --embed-api is set")
+    mo.add_argument("--include-tests", action="store_true", help="also summarize test files and test symbols")
+    mo.add_argument("--write-proposals", action="store_true", help="write discovered config rules to .atlas/guardrails/ as status: proposed")
+    mo.add_argument("--strict", action="store_true", help="fail non-zero if indexing hits any extraction error")
+    mo.add_argument("--overlay", default=None, help="optional external knowledge overlay repo/directory")
+    mo.add_argument("--state-dir", default=None, help="external state directory for index.db")
+    mo.set_defaults(fn=cmd_memory_onboard)
     ms = m_sub.add_parser("status", help="show hierarchical summary coverage and staleness")
     ms.add_argument("repo", nargs="?", default=".")
     ms.add_argument("--stale", action="store_true", help="list only stale summaries")

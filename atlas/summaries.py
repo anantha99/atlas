@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .config import AtlasConfig
+from .notes import Note
 from .proof import is_test_file
 from .requirements import resolve_module_for_path
 from .store import Store, SummaryRecord
+from .vectors import Embedder, index_memory_vectors
 
 LEVELS = ("symbol", "file", "feature", "repo")
 
@@ -461,6 +463,9 @@ def refresh_summaries(
     config: AtlasConfig | None = None,
     *,
     summarizer: SummarizerFn | None = None,
+    embedder: Embedder | None = None,
+    index_vectors: bool = True,
+    notes: Iterable[Note] = (),
     force: bool = False,
     include_tests: bool = False,
     change_note: str = "",
@@ -739,6 +744,9 @@ def refresh_summaries(
         refreshed["repo"] += 1
 
     store.commit()
+    vec_res: dict[str, Any] = {}
+    if index_vectors:
+        vec_res = index_memory_vectors(store, notes=notes, embedder=embedder, force=force)
     return {
         "refreshed": sum(refreshed.values()),
         "unchanged": sum(unchanged.values()),
@@ -752,4 +760,5 @@ def refresh_summaries(
             for lvl in LEVELS
         },
         "stale_remaining": store.summary_stats()["stale"],
+        "vectors": vec_res,
     }

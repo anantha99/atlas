@@ -35,7 +35,9 @@ from .guardrails import Guardrail
 from .indexer import index_repo
 from .notes import detect_stale_notes, load_notes, notes_about, write_note
 from .store import Store, open_store
+from .summaries import refresh_summaries
 from .tracker import RepoTracker
+from .vectors import hybrid_search_summaries
 
 DB_REL = ".atlas/index.db"
 MAX_WEBHOOK_BYTES = 1_048_576  # 1 MiB cap for webhook payloads
@@ -70,6 +72,7 @@ class Atlas:
         endpoint_prefix: str = "",
         peer_timeout: float = DEFAULT_PEER_TIMEOUT,
         local_peer_resolver=None,
+        auto_refresh_memory: bool | None = None,
     ):
         self.repo = repo.resolve()
         self.overlay = resolve_overlay(overlay)
@@ -81,11 +84,29 @@ class Atlas:
         self.lock = threading.Lock()
         self.tracker = tracker
         self.last_indexed_at: str | None = None
+        if auto_refresh_memory is None:
+            self.auto_refresh_memory = (
+                os.environ.get("ATLAS_AUTO_REFRESH_MEMORY", "").strip().lower() in ("1", "true", "yes")
+            )
+        else:
+            self.auto_refresh_memory = auto_refresh_memory
 
     def refresh(self) -> dict:
         with self.lock:
             res = index_repo(self.repo, self.store, log=lambda *_: None)
             self.last_indexed_at = datetime.now(timezone.utc).isoformat()
+            if self.auto_refresh_memory and (
+                res.get("stale_summaries", 0) > 0 or res["indexed"] > 0 or res["removed"] > 0
+            ):
+                mem = refresh_summaries(
+                    self.repo,
+                    self.store,
+                    self.config,
+                    notes=self.notes,
+                    change_note="MR auto-sync",
+                )
+                res["memory_refreshed"] = mem["refreshed"]
+                res["stale_summaries"] = mem["stale_remaining"]
             return res
 
     def sync(self) -> dict:
@@ -728,14 +749,20 @@ def build_server(
         Always reports staleness and last verified commit rather than presenting stale memory as current."""
         with atlas.lock:
             if query.strip():
-                rows = atlas.store.search_summaries(query.strip(), level=level.strip(), limit=limit)
+                rows = hybrid_search_summaries(
+                    atlas.store,
+                    query.strip(),
+                    level=level.strip(),
+                    limit=limit,
+                )
                 if not rows:
                     return f"No memory summaries matching '{query.strip()}'."
                 lines = [f"Memory matches for '{query.strip()}':"]
                 for r in rows:
                     vsha = (r["verified_commit"] or "?")[:12]
                     tag = f"STALE (verified {vsha})" if r["status"] == "stale" else f"current ({vsha})"
-                    lines.append(f"- [{r['level']}] {r['target']} [{tag}]: {r['summary'][:220]}")
+                    via = "+".join(r.get("match_sources") or ["fts"])
+                    lines.append(f"- [{r['level']}] {r['target']} [{tag}; {via}]: {r['summary'][:220]}")
                 return "\n".join(lines)
 
             if target.strip():

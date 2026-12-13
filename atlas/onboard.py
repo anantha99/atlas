@@ -1,0 +1,189 @@
+"""Brownfield onboarding: deterministic scan, risk-weighted summary population, and proposed-only policy mining."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from .config import AtlasConfig, load_config
+from .guardrails import GUARDRAILS_DIR, Guardrail
+from .indexer import index_repo
+from .notes import load_notes
+from .proof import is_test_file
+from .store import Store
+from .summaries import SummarizerFn, refresh_summaries
+from .vectors import Embedder
+
+
+def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
+    """Rank production files by risk (churn + incoming dependents + co-change coupling)."""
+    churn_map = {
+        r["path"]: int(r["commits"])
+        for r in store.db.execute("SELECT path, commits FROM file_churn").fetchall()
+    }
+    in_deg: dict[str, int] = {}
+    for r in store.db.execute(
+        "SELECT dst_file, COUNT(*) c FROM edges WHERE dst_file != '' AND dst_file != src_file GROUP BY dst_file"
+    ).fetchall():
+        in_deg[r["dst_file"]] = int(r["c"])
+
+    cochange_deg: dict[str, int] = {}
+    for r in store.db.execute("SELECT file_a, file_b FROM cochange").fetchall():
+        cochange_deg[r["file_a"]] = cochange_deg.get(r["file_a"], 0) + 1
+        cochange_deg[r["file_b"]] = cochange_deg.get(r["file_b"], 0) + 1
+
+    ranked: list[dict[str, Any]] = []
+    for path in store.file_hashes():
+        if is_test_file(path):
+            continue
+        commits = churn_map.get(path, 0)
+        dependents = in_deg.get(path, 0)
+        coupled = cochange_deg.get(path, 0)
+        score = commits * 2 + dependents + coupled
+        ranked.append({
+            "path": path,
+            "score": score,
+            "commits": commits,
+            "dependents": dependents,
+            "cochange_partners": coupled,
+        })
+    ranked.sort(key=lambda x: (-x["score"], x["path"]))
+    return ranked[:limit]
+
+
+def discover_config_guardrails(repo: Path) -> list[tuple[str, Guardrail]]:
+    """Mine mechanical rules from repo CI/linter configs as *proposed* guardrails (never active)."""
+    repo = repo.resolve()
+    found: list[tuple[str, Guardrail]] = []
+
+    pyproject = repo / "pyproject.toml"
+    py_text = pyproject.read_text(encoding="utf-8", errors="ignore") if pyproject.is_file() else ""
+    precommit = repo / ".pre-commit-config.yaml"
+    pc_text = precommit.read_text(encoding="utf-8", errors="ignore") if precommit.is_file() else ""
+
+    # 1. Ruff formatting/linting configured
+    if "[tool.ruff" in py_text or "ruff-pre-commit" in pc_text:
+        src = "pyproject.toml" if "[tool.ruff" in py_text else ".pre-commit-config.yaml"
+        found.append((
+            "proposed-ruff-linter.yaml",
+            Guardrail(
+                scope="*",
+                prefer="Use Ruff for linting and formatting",
+                avoid="Introducing unformatted code or conflicting formatters",
+                rationale="Ruff is configured in repository tooling.",
+                sources=(src,),
+                severity="must",
+                status="proposed",
+            ),
+        ))
+
+    # 2. Single-line imports (isort force-single-line)
+    if re.search(r"force[-_]single[-_]line\s*=\s*true", py_text, re.IGNORECASE):
+        found.append((
+            "proposed-single-line-imports.yaml",
+            Guardrail(
+                scope="*",
+                prefer="Use single-line imports (force-single-line = true)",
+                avoid="Comma-separated multi-symbol imports on one line",
+                rationale="Configured in pyproject.toml isort/ruff rules.",
+                sources=("pyproject.toml",),
+                severity="must",
+                status="proposed",
+            ),
+        ))
+
+    # 3. Strict mypy
+    if re.search(r"\[tool\.mypy\][\s\S]{0,400}strict\s*=\s*true", py_text, re.IGNORECASE):
+        found.append((
+            "proposed-mypy-strict.yaml",
+            Guardrail(
+                scope="*",
+                prefer="Annotate functions and types to satisfy strict mypy",
+                avoid="Untyped public signatures or unchecked Any leaks",
+                rationale="Strict mypy checking is enabled in pyproject.toml.",
+                sources=("pyproject.toml",),
+                severity="must",
+                status="proposed",
+            ),
+        ))
+
+    # 4. Doc vs CI formatter conflict (e.g. CONTRIBUTING mentions Black while pre-commit runs Ruff)
+    for contrib_name in ("CONTRIBUTING.md", "CONTRIBUTING.rst", "docs/contributing.rst"):
+        cpath = repo / contrib_name
+        if cpath.is_file():
+            ctext = cpath.read_text(encoding="utf-8", errors="ignore")
+            if re.search(r"\bblack\b", ctext, re.IGNORECASE) and "ruff-pre-commit" in pc_text:
+                found.append((
+                    "proposed-formatter-conflict.yaml",
+                    Guardrail(
+                        scope="*",
+                        prefer="Follow pre-commit Ruff formatting and reconcile contributor docs",
+                        avoid="Running Black when pre-commit enforces Ruff",
+                        rationale=f"{contrib_name} references Black while .pre-commit-config.yaml runs Ruff.",
+                        sources=(contrib_name, ".pre-commit-config.yaml"),
+                        severity="prefer",
+                        status="proposed",
+                    ),
+                ))
+                break
+
+    return found
+
+
+def onboard_repo(
+    repo: Path,
+    store: Store,
+    config: AtlasConfig | None = None,
+    *,
+    summarizer: SummarizerFn | None = None,
+    embedder: Embedder | None = None,
+    overlay: Path | str | None = None,
+    strict: bool = False,
+    include_tests: bool = False,
+    write_proposals: bool = False,
+    proposal_root: Path | None = None,
+) -> dict[str, Any]:
+    """Run 4-stage brownfield onboarding: scan -> rank hot spots -> 4-level memory + vectors -> proposed rules."""
+    repo = repo.resolve()
+    cfg = config or load_config(repo, overlay=overlay)
+
+    idx_res = index_repo(
+        repo,
+        store,
+        log=lambda *_: None,
+        config_test_command=cfg.test_command,
+        strict=strict,
+    )
+    hot_files = rank_hot_files(store, limit=15)
+    notes = load_notes(repo, overlay=overlay)
+    mem_res = refresh_summaries(
+        repo,
+        store,
+        cfg,
+        summarizer=summarizer,
+        embedder=embedder,
+        notes=notes,
+        include_tests=include_tests,
+        change_note="brownfield onboard",
+    )
+
+    discovered = discover_config_guardrails(repo)
+    written_proposals: list[str] = []
+    if write_proposals and discovered:
+        target_root = (proposal_root or repo).resolve()
+        gdir = target_root / GUARDRAILS_DIR
+        gdir.mkdir(parents=True, exist_ok=True)
+        for fname, rule in discovered:
+            dest = gdir / fname
+            if not dest.exists():
+                dest.write_text(rule.dump(), encoding="utf-8")
+                written_proposals.append(f"{GUARDRAILS_DIR}/{fname}")
+
+    return {
+        "index": idx_res,
+        "hot_files": hot_files,
+        "memory": mem_res,
+        "discovered_guardrails": [fname for fname, _ in discovered],
+        "written_proposals": written_proposals,
+    }

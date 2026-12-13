@@ -199,6 +199,18 @@ CREATE TRIGGER IF NOT EXISTS summaries_au AFTER UPDATE ON summaries BEGIN
     INSERT INTO summaries_fts(rowid, title, summary, target, unknowns, level)
     VALUES (new.id, new.title, new.summary, new.target, new.unknowns, new.level);
 END;
+
+CREATE TABLE IF NOT EXISTS summary_vectors (
+    kind TEXT NOT NULL,
+    level TEXT NOT NULL,
+    target TEXT NOT NULL,
+    text_hash TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (kind, level, target)
+);
+CREATE INDEX IF NOT EXISTS idx_summary_vectors_model ON summary_vectors(model, kind, level);
 """
 
 
@@ -1137,3 +1149,77 @@ class Store:
             "stale": stale,
             "by_level": by_level,
         }
+
+    # --- optional local vector recall (secondary retrieval over summaries & notes) ---
+    def upsert_vector(
+        self,
+        kind: str,
+        level: str,
+        target: str,
+        text_hash: str,
+        model: str,
+        dims: int,
+        vector: bytes,
+    ) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO summary_vectors"
+            " (kind, level, target, text_hash, model, dims, vector)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (kind, level, target, text_hash, model, dims, vector),
+        )
+
+    def get_vector_meta(self, kind: str, level: str, target: str) -> sqlite3.Row | None:
+        return self.db.execute(
+            "SELECT text_hash, model, dims FROM summary_vectors WHERE kind=? AND level=? AND target=?",
+            (kind, level, target),
+        ).fetchone()
+
+    def list_vectors(
+        self,
+        *,
+        kind: str = "",
+        level: str = "",
+        model: str = "",
+    ) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if kind:
+            clauses.append("kind=?")
+            params.append(kind)
+        if level:
+            clauses.append("level=?")
+            params.append(level)
+        if model:
+            clauses.append("model=?")
+            params.append(model)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return self.db.execute(
+            f"SELECT kind, level, target, text_hash, model, dims, vector FROM summary_vectors{where}",
+            params,
+        ).fetchall()
+
+    def delete_orphaned_vectors(self, live_keys: set[tuple[str, str, str]]) -> int:
+        rows = self.db.execute("SELECT kind, level, target FROM summary_vectors").fetchall()
+        removed = 0
+        for r in rows:
+            key = (r["kind"], r["level"], r["target"])
+            if key not in live_keys:
+                self.db.execute(
+                    "DELETE FROM summary_vectors WHERE kind=? AND level=? AND target=?",
+                    key,
+                )
+                removed += 1
+        return removed
+
+    def vector_stats(self) -> dict:
+        rows = self.db.execute(
+            "SELECT model, kind, COUNT(*) c FROM summary_vectors GROUP BY model, kind"
+        ).fetchall()
+        by_model: dict[str, int] = {}
+        by_kind: dict[str, int] = {}
+        total = 0
+        for r in rows:
+            by_model[r["model"]] = by_model.get(r["model"], 0) + r["c"]
+            by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + r["c"]
+            total += r["c"]
+        return {"total": total, "by_model": by_model, "by_kind": by_kind}
