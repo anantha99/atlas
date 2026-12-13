@@ -390,5 +390,30 @@ def test_rank_hot_files_handles_local_calls_relative_nested_and_package_init(tmp
     assert ranked["pay/process.py"]["dependents"] == 0
 
 
+def test_index_memory_vectors_indexes_real_notes(tmp_path: Path):
+    from atlas.notes import load_notes
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "app.py").write_text("def run():\n    return 1\n")
+    notes_dir = repo / ".atlas" / "notes"
+    notes_dir.mkdir(parents=True)
+    (notes_dir / "sessions.md").write_text(
+        "---\ntitle: Session Cookie Architecture\nabout:\n  - app.py\n---\n"
+        "Sessions are signed client-side cookies.\n"
+    )
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    res = onboard_repo(repo, store, cfg, strict=True, write_proposals=False)
+    assert len(load_notes(repo)) == 1
+    stats = store.vector_stats()
+    assert stats["by_kind"].get("note", 0) == 1
+    assert res["memory"]["vectors"]["embedded"] >= 1
+
+
+
 
 

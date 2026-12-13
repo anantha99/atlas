@@ -209,9 +209,9 @@ def index_memory_vectors(
         items.append((kind, level, target, text, th))
 
     for note in notes:
-        kind, level, target = "note", "note", note.rel_path
+        kind, level, target = "note", "note", note.path
         live_keys.add((kind, level, target))
-        applies = " ".join(note.applies_to)
+        applies = " ".join(note.tags)
         text = f"{note.title} {applies} {note.body}".strip()
         th = _text_hash(text)
         items.append((kind, level, target, text, th))
