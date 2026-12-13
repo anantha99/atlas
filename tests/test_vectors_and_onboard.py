@@ -243,4 +243,31 @@ def test_mr_auto_refresh_preserves_existing_test_summaries(tmp_path: Path):
     assert atlas.store.get_summary("symbol", "tests/test_app.py::test_greet") is not None
 
 
+def test_stale_vectors_after_no_vectors_refresh_are_ignored(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "svc.py").write_text(
+        'def handle():\n    """Handle cryptocurrency settlement."""\n    return 1\n'
+    )
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    refresh_summaries(repo, store, cfg, index_vectors=True)
+    assert any(h["target"] == "svc.py::handle" for h in hybrid_search_summaries(store, "cryptocurrency"))
+
+    # Update summary with index_vectors=False (--no-vectors): old embedding must NOT match anymore.
+    (repo / "svc.py").write_text(
+        'def handle():\n    """Render plain HTML templates."""\n    return 2\n'
+    )
+    _commit_all(repo, "change svc")
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    refresh_summaries(repo, store, cfg, index_vectors=False)
+    hits = hybrid_search_summaries(store, "cryptocurrency")
+    assert all(h["target"] != "svc.py::handle" for h in hits)
+
+
+
 

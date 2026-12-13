@@ -185,6 +185,10 @@ def _text_hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
+def _summary_embed_text(row: Any) -> str:
+    return f"{row['title']} {row['target']} {row['summary']} {row['unknowns']}".strip()
+
+
 def index_memory_vectors(
     store: Store,
     notes: Iterable[Note] = (),
@@ -200,7 +204,7 @@ def index_memory_vectors(
     for row in store.list_summaries(limit=100000):
         kind, level, target = "summary", row["level"], row["target"]
         live_keys.add((kind, level, target))
-        text = f"{row['title']} {target} {row['summary']} {row['unknowns']}".strip()
+        text = _summary_embed_text(row)
         th = _text_hash(text)
         items.append((kind, level, target, text, th))
 
@@ -283,8 +287,15 @@ def hybrid_search_summaries(
     if emb is not None:
         vec_rows = store.list_vectors(kind="summary", level=level, model=emb.model)
         if vec_rows:
+            current_hashes = {
+                (r["level"], r["target"]): _text_hash(_summary_embed_text(r))
+                for r in store.list_summaries(level=level, limit=100000)
+            }
             q_vec = emb.embed(q)
             for vr in vec_rows:
+                expected_hash = current_hashes.get((vr["level"], vr["target"]))
+                if expected_hash is None or vr["text_hash"] != expected_hash:
+                    continue
                 sim = cosine_similarity(q_vec, unpack_vector(vr["vector"]))
                 if sim >= min_cosine:
                     vec_hits.append((sim, vr["level"], vr["target"]))
