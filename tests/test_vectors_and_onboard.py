@@ -353,4 +353,42 @@ def test_rank_hot_files_resolves_explicit_module_import_with_shared_symbol_name(
     assert ranked["other.py"]["dependents"] == 0
 
 
+def test_rank_hot_files_handles_local_calls_relative_nested_and_package_init(tmp_path: Path):
+    from atlas.onboard import rank_hot_files
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    # 1. Local call helper() must NOT credit unrelated helper.py
+    (repo / "helper.py").write_text("def unrelated():\n    return 0\n")
+    (repo / "caller.py").write_text("def helper():\n    return 1\n\ndef run():\n    return helper()\n")
+    # 2. Relative import from .billing in pkg/ must credit pkg/billing.py, not root billing.py
+    (repo / "billing.py").write_text("def charge():\n    return 'root'\n")
+    (repo / "tools").mkdir()
+    (repo / "tools" / "billing.py").write_text("def charge():\n    return 'tools'\n")
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "__init__.py").write_text("")
+    (repo / "pkg" / "billing.py").write_text("def charge():\n    return 'pkg'\n")
+    (repo / "pkg" / "svc.py").write_text("from .billing import charge\n\ndef go():\n    return charge()\n")
+    # 3. Absolute import from billing must credit root billing.py even when tools/billing.py exists
+    (repo / "root_user.py").write_text("from billing import charge\n\ndef go():\n    return charge()\n")
+    # 4. Package __init__.py export must be credited over same-named submodule
+    (repo / "pay").mkdir()
+    (repo / "pay" / "__init__.py").write_text("def process():\n    return 'init'\n")
+    (repo / "pay" / "process.py").write_text("def internal():\n    return 'sub'\n")
+    (repo / "consumer.py").write_text("from pay import process\n\ndef go():\n    return process()\n")
+    _commit_all(repo, "init")
+
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    ranked = {r["path"]: r for r in rank_hot_files(store, limit=20)}
+    assert ranked["helper.py"]["dependents"] == 0
+    assert ranked["pkg/billing.py"]["dependents"] == 1
+    assert ranked["billing.py"]["dependents"] == 1
+    assert ranked["tools/billing.py"]["dependents"] == 0
+    assert ranked["pay/__init__.py"]["dependents"] == 1
+    assert ranked["pay/process.py"]["dependents"] == 0
+
+
+
 

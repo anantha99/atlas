@@ -24,28 +24,91 @@ def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
     }
     prod_files = {p for p in store.file_hashes() if not is_test_file(p)}
 
-    # Build module -> file and symbol -> file lookups so tree-sitter edges (which lack dst_file)
-    # resolve explicit imports and unambiguous calls without false positives from shared names.
-    mod_to_files: dict[str, set[str]] = {}
+    # Build exact module -> file lookups (repo-relative and src/-relative) plus symbol lookups
+    # so tree-sitter edges (which lack dst_file) resolve imports and calls accurately.
+    exact_mod_to_files: dict[str, set[str]] = {}
+    init_by_pkg: dict[str, str] = {}
     for f in prod_files:
         stem = f.rsplit(".", 1)[0]
+        is_init = stem.endswith("/__init__") or stem == "__init__"
         if stem.endswith("/__init__"):
             stem = stem[:-9]
-        parts = [p for p in stem.split("/") if p]
-        for i in range(len(parts)):
-            mod_to_files.setdefault(".".join(parts[i:]), set()).add(f)
+        elif stem == "__init__":
+            stem = ""
+        mod = stem.replace("/", ".")
+        if mod:
+            exact_mod_to_files.setdefault(mod, set()).add(f)
+            if is_init:
+                init_by_pkg[mod] = f
+        if stem.startswith("src/"):
+            src_mod = stem[4:].replace("/", ".")
+            if src_mod:
+                exact_mod_to_files.setdefault(src_mod, set()).add(f)
+                if is_init:
+                    init_by_pkg[src_mod] = f
 
     sym_to_files: dict[str, set[str]] = {}
+    file_symbol_names: dict[str, set[str]] = {}
     for r in store.db.execute("SELECT file, name, qualname FROM symbols").fetchall():
         f = r["file"]
         if f in prod_files:
             sym_to_files.setdefault(r["name"], set()).add(f)
             sym_to_files.setdefault(r["qualname"], set()).add(f)
+            file_symbol_names.setdefault(f, set()).add(r["name"])
+
+    def _resolve_import_target(src: str, dst: str) -> str | None:
+        # Handle relative imports (./foo, ../foo, .foo, ..foo) against src's package directory.
+        src_parts = [p for p in Path(src).parent.as_posix().split("/") if p and p != "."]
+        if dst.startswith("./") or dst.startswith("../"):
+            rel_parts = list(src_parts)
+            for seg in dst.split("/"):
+                if seg in ("", "."):
+                    continue
+                if seg == "..":
+                    if not rel_parts:
+                        return None
+                    rel_parts.pop()
+                else:
+                    rel_parts.append(seg)
+            candidates = [".".join(rel_parts)] if rel_parts else []
+        elif dst.startswith("."):
+            dots = len(dst) - len(dst.lstrip("."))
+            up = dots - 1
+            if up > len(src_parts):
+                return None
+            base_parts = src_parts[: len(src_parts) - up] if up else list(src_parts)
+            rest = [s for s in dst.lstrip(".").split(".") if s]
+            full_parts = base_parts + rest
+            candidates = [".".join(full_parts)] if full_parts else []
+        else:
+            clean = dst.replace("/", ".")
+            segs = [s for s in clean.split(".") if s]
+            candidates = [".".join(segs)] if segs else []
+
+        if not candidates:
+            return None
+        segs = [s for s in candidates[0].split(".") if s]
+        # If the parent package has an __init__.py that explicitly defines the imported symbol,
+        # prefer the package initializer over a same-named submodule.
+        if len(segs) >= 2:
+            pkg_mod = ".".join(segs[:-1])
+            init_file = init_by_pkg.get(pkg_mod)
+            if init_file and init_file != src and segs[-1] in file_symbol_names.get(init_file, ()):
+                return init_file
+
+        for end in range(len(segs), 0, -1):
+            mtargets = exact_mod_to_files.get(".".join(segs[:end]))
+            if mtargets:
+                if src not in mtargets and len(mtargets) == 1:
+                    return next(iter(mtargets))
+                return None
+        return None
 
     dependents_by_file: dict[str, set[str]] = {}
     for r in store.db.execute(
-        "SELECT DISTINCT src_file, dst_file, dst FROM edges"
+        "SELECT DISTINCT kind, src_file, dst_file, dst FROM edges"
     ).fetchall():
+        kind = r["kind"]
         src = r["src_file"]
         dst_file = r["dst_file"]
         if dst_file:
@@ -53,20 +116,12 @@ def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
                 dependents_by_file.setdefault(dst_file, set()).add(src)
             continue
         dst = r["dst"]
-        # 1. Try explicit module/package prefix resolution first (e.g. "billing.process" -> "billing.py").
-        clean = dst.lstrip("./").replace("/", ".")
-        segs = [s for s in clean.split(".") if s]
-        matched_mod = False
-        for end in range(len(segs), 0, -1):
-            mtargets = mod_to_files.get(".".join(segs[:end]))
-            if mtargets:
-                matched_mod = True
-                if src not in mtargets and len(mtargets) == 1:
-                    dependents_by_file.setdefault(next(iter(mtargets)), set()).add(src)
-                break
-        if matched_mod:
+        if kind == "import":
+            tf = _resolve_import_target(src, dst)
+            if tf and tf != src:
+                dependents_by_file.setdefault(tf, set()).add(src)
             continue
-        # 2. Fall back to unambiguous symbol resolution.
+        # For non-import edges (calls, inherits, references), only resolve unambiguous symbols.
         targets = sym_to_files.get(dst) or sym_to_files.get(dst.rsplit(".", 1)[-1])
         if targets and src not in targets and len(targets) == 1:
             dependents_by_file.setdefault(next(iter(targets)), set()).add(src)
