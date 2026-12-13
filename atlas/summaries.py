@@ -93,6 +93,21 @@ def compute_rollup_hash(items: Iterable[tuple[str, str]]) -> str:
     return h.hexdigest()
 
 
+def _inventory_digest(store: Store) -> str:
+    inv = store.inventory_stats()
+    payload = json.dumps(
+        {
+            "total": inv.get("total", 0),
+            "indexed": inv.get("indexed", 0),
+            "unindexed": inv.get("unindexed", 0),
+            "error": inv.get("error", 0),
+            "by_category": sorted((inv.get("by_category") or {}).items()),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
 def validate_citations(store: Store, citations: Iterable[str]) -> tuple[list[str], list[str]]:
     """Return (valid, broken) citations against the current code index."""
     valid: list[str] = []
@@ -245,6 +260,14 @@ def propagate_staleness(repo: Path, store: Store, scopes: list[str] | None = Non
                                 _enqueue("feature", parent["parent_target"], f"new co-changing file: {p}")
             if has_repo:
                 _enqueue("repo", "repo", f"new unsummarized file(s): {new_prod_files[0]}")
+
+    # 4b. Check repo summary against current tracked-file inventory digest (catches docs/config-only merges).
+    repo_row = store.get_summary("repo", "repo")
+    if repo_row is not None and ("repo", "repo") not in seen_stale:
+        inv_hash = _inventory_digest(store)
+        stored_inv = (repo_row["content_hash"] or "").split(":", 1)[0]
+        if stored_inv != inv_hash:
+            _enqueue("repo", "repo", "tracked-file inventory changed")
 
     # 5. Propagate staleness upward through summary_links (symbol -> file -> feature -> repo).
     while stale_queue:
@@ -674,7 +697,7 @@ def refresh_summaries(
             removed["feature"] += 1
 
     # 4. REPO LEVEL --------------------------------------------------------
-    repo_rollup = compute_rollup_hash(feature_summary_hashes.items())
+    repo_rollup = f"{_inventory_digest(store)}:{compute_rollup_hash(feature_summary_hashes.items())}"
     store.replace_summary_links("repo", "repo", [("feature", s) for s in sorted(live_features)])
     existing_repo = store.get_summary("repo", "repo")
     if unverified_files & target_file_set:

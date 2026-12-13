@@ -448,6 +448,33 @@ def test_broken_citation_invalidates_symbol_and_file_summaries(tmp_path: Path):
     assert "helper.py::help_it" not in store.get_summary("symbol", "caller.py::call_it")["citations"]
 
 
+def test_docs_only_merge_invalidates_and_refreshes_repo_inventory(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "app.py").write_text("def run():\n    return 1\n")
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    refresh_summaries(repo, store, cfg)
+    assert "1 tracked file(s)" in store.get_summary("repo", "repo")["summary"]
+
+    # Docs-only merge adds README.md without touching any code or features.
+    (repo / "README.md").write_text("# Docs\n")
+    _commit_all(repo, "add docs")
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    assert store.get_summary("repo", "repo")["status"] == "stale"
+    assert store.get_summary("file", "app.py")["status"] == "current"
+
+    ref = refresh_summaries(repo, store, cfg)
+    assert ref["by_level"]["repo"]["refreshed"] == 1
+    assert ref["by_level"]["file"]["refreshed"] == 0
+    assert "2 tracked file(s)" in store.get_summary("repo", "repo")["summary"]
+
+
+
 
 
 
