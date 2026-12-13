@@ -54,7 +54,8 @@ def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
         if f in prod_files:
             sym_to_files.setdefault(r["name"], set()).add(f)
             sym_to_files.setdefault(r["qualname"], set()).add(f)
-            file_symbol_names.setdefault(f, set()).add(r["name"])
+            if "." not in r["qualname"]:
+                file_symbol_names.setdefault(f, set()).add(r["name"])
 
     def _resolve_import_target(src: str, dst: str) -> str | None:
         # Handle relative imports (./foo, ../foo, .foo, ..foo) against src's package directory.
@@ -102,6 +103,15 @@ def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
                 if src not in mtargets and len(mtargets) == 1:
                     return next(iter(mtargets))
                 return None
+        # Fallback for local/sibling includes (e.g. #include "widget.h" or bare sibling module).
+        if src_parts and not dst.startswith("."):
+            sibling_rel = "/".join(src_parts + [dst.lstrip("/")])
+            if sibling_rel in prod_files and sibling_rel != src:
+                return sibling_rel
+            sibling_mod = ".".join(src_parts + segs)
+            mtargets = exact_mod_to_files.get(sibling_mod)
+            if mtargets and src not in mtargets and len(mtargets) == 1:
+                return next(iter(mtargets))
         return None
 
     dependents_by_file: dict[str, set[str]] = {}
