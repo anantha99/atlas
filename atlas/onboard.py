@@ -172,10 +172,19 @@ def onboard_repo(
     written_proposals: list[str] = []
     if write_proposals and discovered:
         target_root = (proposal_root or repo).resolve()
+        atlas_dir = target_root / ".atlas"
         gdir = target_root / GUARDRAILS_DIR
+        for check in (atlas_dir, gdir):
+            if check.is_symlink():
+                raise ValueError(f"Refusing to write proposals through symlinked path: {check}")
         gdir.mkdir(parents=True, exist_ok=True)
+        resolved_gdir = gdir.resolve()
+        if not resolved_gdir.is_relative_to(target_root):
+            raise ValueError(f"Guardrails directory escapes output root: {resolved_gdir}")
         for fname, rule in discovered:
-            dest = gdir / fname
+            dest = resolved_gdir / fname
+            if dest.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlinked proposal: {dest}")
             if not dest.exists():
                 dest.write_text(rule.dump(), encoding="utf-8")
                 written_proposals.append(f"{GUARDRAILS_DIR}/{fname}")

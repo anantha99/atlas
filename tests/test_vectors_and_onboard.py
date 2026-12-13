@@ -166,3 +166,22 @@ def test_mr_auto_refresh_memory_on_atlas_refresh(tmp_path: Path):
     assert res2["stale_summaries"] == 0
     assert res2.get("memory_refreshed", 0) >= 3
     assert "Say hello world" in atlas.store.get_summary("symbol", "app.py::greet")["summary"]
+
+
+def test_onboard_refuses_symlinked_guardrails_dir(tmp_path: Path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "pyproject.toml").write_text("[tool.ruff]\nline-length = 100\n")
+    (repo / "app.py").write_text("def x():\n    return 1\n")
+    (repo / ".atlas").mkdir()
+    (repo / ".atlas" / "guardrails").symlink_to(outside)
+    _commit_all(repo, "init")
+
+    store = open_store(tmp_path / "state", DB_REL)
+    with pytest.raises(ValueError, match="symlink"):
+        onboard_repo(repo, store, write_proposals=True)
+    assert list(outside.iterdir()) == []
+
