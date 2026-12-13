@@ -269,5 +269,30 @@ def test_stale_vectors_after_no_vectors_refresh_are_ignored(tmp_path: Path):
     assert all(h["target"] != "svc.py::handle" for h in hits)
 
 
+def test_rank_hot_files_counts_unique_dependents_without_scip(tmp_path: Path):
+    from atlas.onboard import rank_hot_files
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "hub.py").write_text("def core_helper():\n    return 1\n")
+    (repo / "a.py").write_text(
+        "from hub import core_helper\ndef f1():\n    return core_helper() + core_helper()\n"
+    )
+    (repo / "b.py").write_text(
+        "from hub import core_helper\ndef f2():\n    return core_helper()\n"
+    )
+    (repo / "leaf.py").write_text("def unused():\n    return 0\n")
+    _commit_all(repo, "init")
+
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    ranked = {r["path"]: r for r in rank_hot_files(store, limit=10)}
+    # hub.py has 2 unique dependent files (a.py and b.py), even though a.py calls core_helper twice.
+    assert ranked["hub.py"]["dependents"] == 2
+    assert ranked["leaf.py"]["dependents"] == 0
+
+
+
 
 

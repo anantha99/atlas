@@ -17,16 +17,37 @@ from .vectors import Embedder
 
 
 def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
-    """Rank production files by risk (churn + incoming dependents + co-change coupling)."""
+    """Rank production files by risk (churn + unique incoming dependent files + co-change coupling)."""
     churn_map = {
         r["path"]: int(r["commits"])
         for r in store.db.execute("SELECT path, commits FROM file_churn").fetchall()
     }
-    in_deg: dict[str, int] = {}
+    prod_files = {p for p in store.file_hashes() if not is_test_file(p)}
+
+    # Build symbol -> file lookup so tree-sitter edges (which lack dst_file) also resolve dependents.
+    sym_to_files: dict[str, set[str]] = {}
+    for r in store.db.execute("SELECT file, name, qualname FROM symbols").fetchall():
+        f = r["file"]
+        if f in prod_files:
+            sym_to_files.setdefault(r["name"], set()).add(f)
+            sym_to_files.setdefault(r["qualname"], set()).add(f)
+
+    dependents_by_file: dict[str, set[str]] = {}
     for r in store.db.execute(
-        "SELECT dst_file, COUNT(*) c FROM edges WHERE dst_file != '' AND dst_file != src_file GROUP BY dst_file"
+        "SELECT DISTINCT src_file, dst_file, dst FROM edges"
     ).fetchall():
-        in_deg[r["dst_file"]] = int(r["c"])
+        src = r["src_file"]
+        dst_file = r["dst_file"]
+        if dst_file:
+            if dst_file != src and dst_file in prod_files:
+                dependents_by_file.setdefault(dst_file, set()).add(src)
+            continue
+        dst = r["dst"]
+        targets = sym_to_files.get(dst) or sym_to_files.get(dst.rsplit(".", 1)[-1])
+        if targets:
+            for tf in targets:
+                if tf != src:
+                    dependents_by_file.setdefault(tf, set()).add(src)
 
     cochange_deg: dict[str, int] = {}
     for r in store.db.execute("SELECT file_a, file_b FROM cochange").fetchall():
@@ -34,11 +55,9 @@ def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
         cochange_deg[r["file_b"]] = cochange_deg.get(r["file_b"], 0) + 1
 
     ranked: list[dict[str, Any]] = []
-    for path in store.file_hashes():
-        if is_test_file(path):
-            continue
+    for path in prod_files:
         commits = churn_map.get(path, 0)
-        dependents = in_deg.get(path, 0)
+        dependents = len(dependents_by_file.get(path, ()))
         coupled = cochange_deg.get(path, 0)
         score = commits * 2 + dependents + coupled
         ranked.append({
