@@ -316,3 +316,22 @@ def test_hybrid_search_falls_back_to_fts_on_embed_error(tmp_path: Path):
     hits = hybrid_search_summaries(store, "invoices", embedder=broken)
     assert any(h["target"] == "svc.py::settle" and h["match_sources"] == ["fts"] for h in hits)
 
+
+def test_rank_hot_files_ignores_self_calls_with_same_name(tmp_path: Path):
+    from atlas.onboard import rank_hot_files
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "alpha.py").write_text("def helper():\n    return 1\n\ndef run():\n    return helper()\n")
+    (repo / "beta.py").write_text("def helper():\n    return 2\n")
+    _commit_all(repo, "init")
+
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    ranked = {r["path"]: r for r in rank_hot_files(store, limit=10)}
+    # alpha.py calling its own helper() must NOT credit beta.py as having a dependent.
+    assert ranked["beta.py"]["dependents"] == 0
+    assert ranked["alpha.py"]["dependents"] == 0
+
+

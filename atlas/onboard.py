@@ -44,10 +44,9 @@ def rank_hot_files(store: Store, *, limit: int = 20) -> list[dict[str, Any]]:
             continue
         dst = r["dst"]
         targets = sym_to_files.get(dst) or sym_to_files.get(dst.rsplit(".", 1)[-1])
-        if targets:
-            for tf in targets:
-                if tf != src:
-                    dependents_by_file.setdefault(tf, set()).add(src)
+        if targets and src not in targets and len(targets) == 1:
+            tf = next(iter(targets))
+            dependents_by_file.setdefault(tf, set()).add(src)
 
     cochange_deg: dict[str, int] = {}
     for r in store.db.execute("SELECT file_a, file_b FROM cochange").fetchall():
