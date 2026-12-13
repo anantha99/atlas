@@ -298,3 +298,35 @@ def test_llm_summarizer_does_not_route_summary_key_to_openrouter(monkeypatch: py
     assert captured["base_url"] == "https://openrouter.ai/api/v1"
 
 
+def test_preceding_doc_comment_edit_invalidates_symbol_summary(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "Greeter.java").write_text(
+        "public class Greeter {\n"
+        "  // Old doc comment\n"
+        "  public int greet() { return 1; }\n"
+        "}\n"
+    )
+    _commit_all(repo, "init")
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    refresh_summaries(repo, store, cfg)
+    assert "Old doc comment" in store.get_summary("symbol", "Greeter.java::Greeter.greet")["summary"]
+
+    (repo / "Greeter.java").write_text(
+        "public class Greeter {\n"
+        "  // Updated doc comment\n"
+        "  public int greet() { return 1; }\n"
+        "}\n"
+    )
+    _commit_all(repo, "edit doc comment")
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    assert store.get_summary("symbol", "Greeter.java::Greeter.greet")["status"] == "stale"
+
+    refresh_summaries(repo, store, cfg)
+    assert "Updated doc comment" in store.get_summary("symbol", "Greeter.java::Greeter.greet")["summary"]
+
+
+

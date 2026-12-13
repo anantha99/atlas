@@ -41,8 +41,16 @@ def feature_target(slug: str) -> str:
     return f"feature:{clean}"
 
 
-def compute_symbol_hash(repo: Path, file_path: str, line_start: int, line_end: int) -> str:
-    """Hash only the symbol's source slice so editing one method leaves siblings current."""
+def compute_symbol_hash(
+    repo: Path,
+    file_path: str,
+    line_start: int,
+    line_end: int,
+    *,
+    doc: str = "",
+    signature: str = "",
+) -> str:
+    """Hash the symbol's source slice plus its indexed doc/signature so preceding doc comment edits invalidate it."""
     full = repo / file_path
     try:
         lines = full.read_bytes().splitlines(keepends=True)
@@ -51,7 +59,12 @@ def compute_symbol_hash(repo: Path, file_path: str, line_start: int, line_end: i
     start = max(0, line_start - 1)
     end = min(len(lines), max(line_start, line_end))
     snippet = b"".join(lines[start:end])
-    return hashlib.sha1(snippet).hexdigest()
+    h = hashlib.sha1(snippet)
+    h.update(b"\x00sig:")
+    h.update(signature.encode("utf-8"))
+    h.update(b"\x00doc:")
+    h.update(doc.encode("utf-8"))
+    return h.hexdigest()
 
 
 def compute_rollup_hash(items: Iterable[tuple[str, str]]) -> str:
@@ -105,13 +118,15 @@ def propagate_staleness(repo: Path, store: Store) -> int:
     repo = repo.resolve()
     file_hashes = store.file_hashes()
     symbol_rows = store.db.execute(
-        "SELECT file, qualname, line_start, line_end FROM symbols"
+        "SELECT file, qualname, line_start, line_end, doc, signature FROM symbols"
     ).fetchall()
-    current_symbols: dict[str, tuple[str, int, int]] = {}
+    current_symbols: dict[str, tuple[str, int, int, str, str]] = {}
     for r in symbol_rows:
         t = symbol_target(r["file"], r["qualname"])
-        # Keep the first occurrence if overloaded; hash covers its span.
-        current_symbols.setdefault(t, (r["file"], int(r["line_start"]), int(r["line_end"])))
+        # Keep the first occurrence if overloaded; hash covers its span + doc/signature.
+        current_symbols.setdefault(
+            t, (r["file"], int(r["line_start"]), int(r["line_end"]), r["doc"] or "", r["signature"] or "")
+        )
 
     stale_queue: deque[tuple[str, str]] = deque()
     seen_stale: set[tuple[str, str]] = set()
@@ -134,8 +149,8 @@ def propagate_staleness(repo: Path, store: Store) -> int:
         if info is None:
             _enqueue("symbol", target, "symbol removed")
             continue
-        fpath, ls, le = info
-        now_hash = compute_symbol_hash(repo, fpath, ls, le)
+        fpath, ls, le, doc, sig = info
+        now_hash = compute_symbol_hash(repo, fpath, ls, le, doc=doc, signature=sig)
         if now_hash != row["content_hash"]:
             _enqueue("symbol", target, "symbol source changed")
 
@@ -407,7 +422,14 @@ def refresh_summaries(
             seen_qual.add(qual)
             t = symbol_target(fpath, qual)
             live_symbol_targets.add(t)
-            shash = compute_symbol_hash(repo, fpath, int(sym["line_start"]), int(sym["line_end"]))
+            shash = compute_symbol_hash(
+                repo,
+                fpath,
+                int(sym["line_start"]),
+                int(sym["line_end"]),
+                doc=sym["doc"] or "",
+                signature=sym["signature"] or "",
+            )
             file_to_symbol_hashes[fpath].append((t, shash))
             existing = store.get_summary("symbol", t)
             if (
