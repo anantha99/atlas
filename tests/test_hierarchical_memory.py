@@ -1,0 +1,270 @@
+"""Tests for thread-safe indexing, 100% file inventory, and 4-level MR-synced memory."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from atlas.cli import main as cli_main
+from atlas.config import load_config
+from atlas.context import decision_context
+from atlas.indexer import extract, index_repo
+from atlas.notes import load_notes
+from atlas.server import DB_REL, build_server
+from atlas.store import open_store
+from atlas.summaries import propagate_staleness, refresh_summaries
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def _init_git_repo(repo: Path) -> None:
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+
+
+def _commit_all(repo: Path, msg: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _tool_text(server, tool: str, kwargs: dict) -> str:
+    result = asyncio.run(server.call_tool(tool, kwargs))
+    items = getattr(result, "content", result)
+    return "\n".join(getattr(item, "text", str(item)) for item in items)
+
+
+def test_concurrent_extract_is_thread_safe():
+    java_samples = [
+        f"package demo;\npublic class C{i} {{\n  public int f{i}(int x) {{ return x + {i}; }}\n}}\n".encode()
+        for i in range(40)
+    ]
+    serial_counts = [len(extract("java", src)[0]) for src in java_samples]
+    assert all(c == 2 for c in serial_counts)
+
+    def _worker(_: int) -> list[int]:
+        return [len(extract("java", src)[0]) for src in java_samples]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_worker, range(4)))
+    for res in results:
+        assert res == serial_counts
+
+
+def test_file_inventory_and_strict_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Demo\n")
+    (repo / "config.yaml").write_text("env: dev\n")
+    (repo / "migrations").mkdir()
+    (repo / "migrations" / "001_init.sql").write_text("CREATE TABLE t(id INT);\n")
+    (repo / "app.py").write_text("def greet():\n    return 'hi'\n")
+    (repo / "broken.py").write_text("def fail():\n    return 1\n")
+    _commit_all(repo, "initial")
+
+    store = open_store(repo, DB_REL)
+    res = index_repo(repo, store, log=lambda *_: None, strict=True)
+    inv = res["inventory"]
+    assert inv["total"] == 5
+    assert inv["indexed"] == 2
+    assert inv["unindexed"] == 3
+    assert inv["error"] == 0
+    stats = store.inventory_stats()
+    assert stats["by_category"]["code"] == 2
+    assert stats["by_category"]["docs"] == 1
+    assert stats["by_category"]["config"] == 1
+    assert stats["by_category"]["migration"] == 1
+
+    # Simulate an extraction failure on broken.py and verify it is recorded and caught by strict=True.
+    real_extract = extract
+
+    def _boom(lang: str, src: bytes):
+        if b"def fail()" in src:
+            raise RuntimeError("simulated parser failure")
+        return real_extract(lang, src)
+
+    monkeypatch.setattr("atlas.indexer.extract", _boom)
+    (repo / "broken.py").write_text("def fail():\n    return 2\n")
+
+    res2 = index_repo(repo, store, log=lambda *_: None, strict=False)
+    assert res2["inventory"]["error"] == 1
+    errs = store.inventory_errors()
+    assert len(errs) == 1
+    assert errs[0]["path"] == "broken.py"
+    assert "simulated parser failure" in errs[0]["error"]
+
+    with pytest.raises(RuntimeError, match="Indexing failed for 1 file"):
+        index_repo(repo, store, log=lambda *_: None, strict=True)
+
+
+def test_hierarchical_memory_mr_staleness_and_incremental_refresh(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+
+    (repo / ".atlas").mkdir()
+    (repo / ".atlas" / "config.yaml").write_text(
+        "spec_version: 1\nscopes:\n  - auth\n  - billing\ntest_command: pytest -q\n"
+    )
+    (repo / "auth").mkdir()
+    (repo / "auth" / "login.py").write_text(
+        'def authenticate(user: str) -> bool:\n'
+        '    """Verify user credentials."""\n'
+        '    return bool(user)\n\n'
+        'def logout(user: str) -> None:\n'
+        '    """Clear active session."""\n'
+        '    pass\n'
+    )
+    (repo / "billing").mkdir()
+    (repo / "billing" / "charge.py").write_text(
+        'def charge_card(amount: int) -> bool:\n'
+        '    """Charge card once using idempotency key."""\n'
+        '    return amount > 0\n'
+    )
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_auth.py").write_text(
+        "from auth.login import authenticate\n\ndef test_auth():\n    assert authenticate('a')\n"
+    )
+    sha1 = _commit_all(repo, "initial commit")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, config_test_command=cfg.test_command, strict=True)
+    first = refresh_summaries(repo, store, cfg)
+    assert first["stale_remaining"] == 0
+    assert first["by_level"]["symbol"]["refreshed"] == 3
+    assert first["by_level"]["file"]["refreshed"] == 2
+    assert first["by_level"]["feature"]["refreshed"] == 2
+    assert first["by_level"]["repo"]["refreshed"] == 1
+
+    # Verify FTS5 search finds the billing method by concept.
+    hits = store.search_summaries("idempotency")
+    assert any(h["target"] == "billing/charge.py::charge_card" for h in hits)
+
+    # Simulate a merged MR that edits ONLY authenticate() in auth/login.py.
+    (repo / "auth" / "login.py").write_text(
+        'def authenticate(user: str) -> bool:\n'
+        '    """Verify user credentials with strict length check."""\n'
+        '    return len(user) > 2\n\n'
+        'def logout(user: str) -> None:\n'
+        '    """Clear active session."""\n'
+        '    pass\n'
+    )
+    sha2 = _commit_all(repo, "MR: tighten authenticate length check")
+
+    idx_res = index_repo(repo, store, log=lambda *_: None, config_test_command=cfg.test_command, strict=True)
+    assert idx_res["stale_summaries"] == 4  # authenticate, auth/login.py, feature:auth, repo
+
+    # Changed symbol + its ancestors are stale; sibling method and unrelated feature stay current.
+    assert store.get_summary("symbol", "auth/login.py::authenticate")["status"] == "stale"
+    assert store.get_summary("symbol", "auth/login.py::logout")["status"] == "current"
+    assert store.get_summary("file", "auth/login.py")["status"] == "stale"
+    assert store.get_summary("feature", "feature:auth")["status"] == "stale"
+    assert store.get_summary("repo", "repo")["status"] == "stale"
+    assert store.get_summary("file", "billing/charge.py")["status"] == "current"
+    assert store.get_summary("feature", "feature:billing")["status"] == "current"
+
+    # atlas_context and atlas_memory must visibly mark stale summaries (never present stale as current).
+    ctx = decision_context(repo, store, cfg, load_notes(repo), None, "auth/login.py::authenticate")
+    assert "STALE" in ctx
+    assert sha1[:12] in ctx
+
+    server = build_server(repo)
+    mem_text = _tool_text(server, "atlas_memory", {"target": "auth/login.py::authenticate"})
+    assert "STALE" in mem_text
+    assert sha1[:12] in mem_text
+    overview = _tool_text(server, "atlas_overview", {})
+    assert "Inventory:" in overview
+    assert "4 stale" in overview
+
+    # Incremental bottom-up refresh updates only the 4 stale nodes.
+    second = refresh_summaries(repo, store, cfg, change_note="MR sync")
+    assert second["stale_remaining"] == 0
+    assert second["refreshed"] == 4
+    assert second["unchanged"] == 4
+    assert second["by_level"]["symbol"]["refreshed"] == 1
+    assert second["by_level"]["symbol"]["unchanged"] == 2
+    assert second["by_level"]["feature"]["refreshed"] == 1
+    assert second["by_level"]["feature"]["unchanged"] == 1
+
+    # History recorded the evolution of authenticate().
+    hist = store.summary_history("symbol", "auth/login.py::authenticate")
+    assert len(hist) == 2
+    assert hist[0]["commit_sha"] == sha2
+    assert hist[1]["commit_sha"] == sha1
+
+    # Re-checking context and atlas_memory now shows current verified memory.
+    ctx_now = decision_context(repo, store, cfg, load_notes(repo), None, "auth/login.py::authenticate")
+    assert "STALE" not in ctx_now
+    assert "strict length check" in ctx_now
+
+
+def test_cli_memory_refresh_and_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "pkg.py").write_text('def run():\n    """Run main workflow."""\n    return 1\n')
+    _commit_all(repo, "init")
+
+    cli_main(["index", "--strict", str(repo)])
+    out1 = capsys.readouterr().out
+    assert "inventory:" in out1
+
+    cli_main(["memory", "refresh", "--strict", str(repo)])
+    out2 = capsys.readouterr().out
+    assert "Refreshed" in out2
+
+    cli_main(["memory", "status", "--strict", str(repo)])
+    out3 = capsys.readouterr().out
+    assert "0 stale" in out3
+
+
+def test_citation_validation_and_deleted_file_cleanup(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "a.py").write_text("def keep():\n    return 1\n")
+    (repo / "b.py").write_text("def gone():\n    return 2\n")
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+
+    def _noisy_summarizer(level: str, target: str, evidence: dict):
+        return {
+            "title": target,
+            "summary": f"Summary for {target}",
+            "citations": [target if level in ("symbol", "file") else "a.py", "does/not/exist.py::ghost"],
+            "unknowns": "",
+        }
+
+    refresh_summaries(repo, store, cfg, summarizer=_noisy_summarizer)
+    sym = store.get_summary("symbol", "a.py::keep")
+    assert "does/not/exist.py::ghost" not in sym["citations"]
+    assert "a.py::keep" in sym["citations"]
+
+    # Delete b.py and re-index: its summaries and parent repo/feature should flip to stale.
+    (repo / "b.py").unlink()
+    _commit_all(repo, "delete b.py")
+    idx_res = index_repo(repo, store, log=lambda *_: None, strict=True)
+    assert idx_res["stale_summaries"] >= 3
+    assert store.get_summary("file", "b.py")["status"] == "stale"
+    assert store.get_summary("symbol", "b.py::gone")["status"] == "stale"
+    assert store.get_summary("repo", "repo")["status"] == "stale"
+
+    # Refreshing cleans up deleted summaries and leaves 0 stale.
+    ref = refresh_summaries(repo, store, cfg)
+    assert ref["stale_remaining"] == 0
+    assert ref["removed"] >= 2
+    assert store.get_summary("file", "b.py") is None
+    assert store.get_summary("symbol", "b.py::gone") is None
+

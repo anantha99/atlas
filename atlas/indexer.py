@@ -12,13 +12,14 @@ import hashlib
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Iterator
 
 from tree_sitter import Node, Parser
 from tree_sitter_language_pack import get_language
 
-from .store import Edge, FileRecord, Store, Symbol
+from .store import Edge, FileRecord, InventoryRecord, Store, Symbol
 
 EXTENSIONS: dict[str, str] = {
     ".py": "python", ".pyi": "python",
@@ -53,13 +54,17 @@ INHERIT_TYPES = {"superclass", "super_interfaces", "argument_list", "delegation_
                  "base_class_clause", "class_heritage", "extends_clause", "implements_clause",
                  "superclass_specifier", "delegation_specifiers"}
 
-_parsers: dict[str, Parser] = {}
+_thread_local = threading.local()
 
 
 def parser_for(lang: str) -> Parser:
-    if lang not in _parsers:
-        _parsers[lang] = Parser(get_language(lang))
-    return _parsers[lang]
+    parsers: dict[str, Parser] | None = getattr(_thread_local, "parsers", None)
+    if parsers is None:
+        parsers = {}
+        _thread_local.parsers = parsers
+    if lang not in parsers:
+        parsers[lang] = Parser(get_language(lang))
+    return parsers[lang]
 
 
 def _text(n: Node, src: bytes) -> str:
@@ -218,7 +223,39 @@ def git(repo: Path, *args: str) -> str | None:
         return None
 
 
-def list_files(repo: Path) -> list[str]:
+DOCS_EXTS = {".md", ".rst", ".txt", ".adoc"}
+CONFIG_EXTS = {
+    ".yaml", ".yml", ".toml", ".json", ".ini", ".cfg", ".xml", ".properties",
+    ".gradle", ".lock", ".env", ".conf",
+}
+CONFIG_NAMES = {
+    "Dockerfile", "Makefile", "Procfile", "Jenkinsfile", "Gemfile", "Rakefile",
+    ".gitignore", ".gitattributes", ".editorconfig", ".dockerignore",
+}
+ASSET_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
+    ".woff", ".woff2", ".ttf", ".eot", ".pdf", ".zip", ".gz", ".tar",
+}
+
+
+def classify_file(path: str) -> str:
+    p = Path(path)
+    parts_lower = {part.lower() for part in p.parts}
+    suffix = p.suffix.lower()
+    if suffix in EXTENSIONS:
+        return "code"
+    if suffix == ".sql" or ("migrations" in parts_lower and suffix in {".sql", ".json", ".yaml", ".yml"}):
+        return "migration"
+    if suffix in DOCS_EXTS or p.name.upper().startswith(("README", "CHANGELOG", "CHANGES", "LICENSE", "CONTRIBUTING")):
+        return "docs"
+    if suffix in CONFIG_EXTS or p.name in CONFIG_NAMES:
+        return "config"
+    if suffix in ASSET_EXTS:
+        return "asset"
+    return "other"
+
+
+def list_all_files(repo: Path) -> list[str]:
     out = git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     if out is not None:
         paths = [p for p in out.split("\0") if p]
@@ -228,9 +265,14 @@ def list_files(repo: Path) -> list[str]:
             dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
             for f in files:
                 paths.append(os.path.relpath(os.path.join(root, f), repo))
-    return [p for p in paths
-            if Path(p).suffix in EXTENSIONS
-            and not any(part in IGNORE_DIRS for part in Path(p).parts)]
+    return [
+        p for p in paths
+        if not any(part in IGNORE_DIRS for part in Path(p).parts)
+    ]
+
+
+def list_files(repo: Path) -> list[str]:
+    return [p for p in list_all_files(repo) if Path(p).suffix in EXTENSIONS]
 
 
 def index_repo(
@@ -240,38 +282,66 @@ def index_repo(
     *,
     scip_path: Path | str | None = None,
     config_test_command: str = "",
+    strict: bool = False,
 ) -> dict:
     from .evolution import extract_evolution
     from .proof import build_test_links, detect_test_runner
     from .scip import find_scip_file, ingest_scip
+    from .summaries import propagate_staleness
 
     repo = repo.resolve()
     known = store.file_hashes()
-    present = set(list_files(repo))
+    all_files = sorted(set(list_all_files(repo)))
+    present = {p for p in all_files if Path(p).suffix in EXTENSIONS}
     stale = [p for p in known if p not in present]
     store.remove_files(stale)
 
     changed = 0
-    for rel in sorted(present):
+    errors: list[dict[str, str]] = []
+    inventory: list[InventoryRecord] = []
+
+    for rel in all_files:
         full = repo / rel
+        if rel not in present:
+            category = classify_file(rel)
+            try:
+                if full.is_symlink() and not full.exists():
+                    raise OSError("broken symlink")
+                h = hashlib.sha1(full.read_bytes()).hexdigest() if full.is_file() else ""
+            except OSError as e:
+                errors.append({"path": rel, "error": str(e)})
+                inventory.append(InventoryRecord(rel, category, "error", error=str(e)))
+                continue
+            inventory.append(InventoryRecord(rel, category, "unindexed", hash=h))
+            continue
+
         try:
             src = full.read_bytes()
-        except OSError:
+        except OSError as e:
+            log(f"skip {rel}: {e}")
+            errors.append({"path": rel, "error": str(e)})
+            inventory.append(InventoryRecord(rel, "code", "error", error=str(e)))
             continue
         h = hashlib.sha1(src).hexdigest()
         if known.get(rel) == h:
+            inventory.append(InventoryRecord(rel, "code", "indexed", hash=h))
             continue
         lang = EXTENSIONS[Path(rel).suffix]
         try:
             symbols, edges = extract(lang, src)
-        except Exception as e:  # a bad grammar shouldn't kill the run
+        except Exception as e:  # record every failure explicitly; never drop silently
             log(f"skip {rel}: {e}")
+            errors.append({"path": rel, "error": str(e)})
+            inventory.append(InventoryRecord(rel, "code", "error", hash=h, error=str(e)))
             continue
         store.upsert_file(FileRecord(rel, lang, h, src.count(b"\n") + 1, symbols, edges))
+        inventory.append(InventoryRecord(rel, "code", "indexed", hash=h))
         changed += 1
         if changed % 200 == 0:
             store.commit()
             log(f"  {changed} files…")
+
+    inv_counts = store.replace_inventory(inventory)
 
     resolved_scip: Path | None = Path(scip_path) if scip_path else find_scip_file(repo)
     if resolved_scip is None and not scip_path:
@@ -300,14 +370,23 @@ def index_repo(
     store.set_meta("repo", str(repo))
     store.set_meta("git_sha", git(repo, "rev-parse", "HEAD") or "")
     store.set_meta("git_remote", git(repo, "remote", "get-url", "origin") or "")
+    stale_summary_count = propagate_staleness(repo, store)
     store.commit()
+
+    if strict and errors:
+        sample = ", ".join(f"{e['path']}: {e['error']}" for e in errors[:5])
+        raise RuntimeError(f"Indexing failed for {len(errors)} file(s): {sample}")
+
     return {
         "indexed": changed,
         "removed": len(stale),
-        "unchanged": len(present) - changed,
+        "unchanged": len(present) - changed - sum(1 for e in errors if e["path"] in present),
         "scip_edges": scip_edges,
         "test_links": test_link_count,
         "test_command": test_cmd,
         "churn_files": churn_count,
         "cochange_pairs": cochange_count,
+        "inventory": inv_counts,
+        "errors": errors,
+        "stale_summaries": stale_summary_count,
     }
