@@ -388,6 +388,33 @@ def test_failed_extraction_file_does_not_regain_current_summary(tmp_path: Path, 
     assert store.get_summary("repo", "repo")["status"] == "stale"
 
 
+def test_new_file_in_existing_feature_marks_feature_stale(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "auth").mkdir()
+    (repo / "auth" / "login.py").write_text("def login():\n    return True\n")
+    (repo / "billing").mkdir()
+    (repo / "billing" / "pay.py").write_text("def pay():\n    return True\n")
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    refresh_summaries(repo, store, cfg)
+    assert store.get_summary("feature", "feature:auth")["status"] == "current"
+    assert store.get_summary("feature", "feature:billing")["status"] == "current"
+
+    # Merge adds a new file under auth/ — feature:auth and repo must flip to stale, billing stays current.
+    (repo / "auth" / "tokens.py").write_text("def issue_token():\n    return 'tok'\n")
+    _commit_all(repo, "add auth/tokens.py")
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    assert store.get_summary("feature", "feature:auth")["status"] == "stale"
+    assert store.get_summary("repo", "repo")["status"] == "stale"
+    assert store.get_summary("feature", "feature:billing")["status"] == "current"
+
+
+
 
 
 

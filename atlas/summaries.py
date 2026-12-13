@@ -126,7 +126,7 @@ def validate_citations(store: Store, citations: Iterable[str]) -> tuple[list[str
     return valid, broken
 
 
-def propagate_staleness(repo: Path, store: Store) -> int:
+def propagate_staleness(repo: Path, store: Store, scopes: list[str] | None = None) -> int:
     """Compare stored summary hashes & citations against current code and propagate staleness upward.
 
     Returns the total number of summaries currently marked stale.
@@ -216,12 +216,33 @@ def propagate_staleness(repo: Path, store: Store) -> int:
             if broken:
                 _enqueue(level, target, f"cited target missing: {broken[0]}")
 
-    # 4. If new indexed files exist that have no file summary yet, mark repo summary stale.
-    if store.get_summary("repo", "repo") is not None:
+    # 4. If new indexed files exist that have no file summary yet, mark affected features & repo stale.
+    existing_features = {r["target"] for r in store.list_summaries(level="feature", limit=10000)}
+    has_repo = store.get_summary("repo", "repo") is not None
+    if existing_features or has_repo:
         summarized_files = {r["target"] for r in store.list_summaries(level="file", limit=50000)}
         new_prod_files = [p for p in file_hashes if not is_test_file(p) and p not in summarized_files]
         if new_prod_files:
-            _enqueue("repo", "repo", f"new unsummarized file(s): {new_prod_files[0]}")
+            effective_scopes = (
+                list(scopes)
+                if scopes is not None
+                else [
+                    s.removeprefix("feature:")
+                    for s in existing_features
+                    if s not in ("feature:root", "feature:core")
+                ]
+            )
+            for p in new_prod_files:
+                ft = feature_target(resolve_module_for_path(p, effective_scopes))
+                if ft in existing_features:
+                    _enqueue("feature", ft, f"new unsummarized file: {p}")
+                for cc in store.cochange_for_file(p, limit=3):
+                    if cc["shared_commits"] >= 3:
+                        for parent in store.summary_parents("file", cc["partner"]):
+                            if parent["parent_level"] == "feature" and parent["parent_target"] in existing_features:
+                                _enqueue("feature", parent["parent_target"], f"new co-changing file: {p}")
+            if has_repo:
+                _enqueue("repo", "repo", f"new unsummarized file(s): {new_prod_files[0]}")
 
     # 5. Propagate staleness upward through summary_links (symbol -> file -> feature -> repo).
     while stale_queue:
@@ -427,7 +448,7 @@ def refresh_summaries(
     scopes = config.scopes if config is not None else []
 
     # First ensure staleness reflects the current working tree / index.
-    propagate_staleness(repo, store)
+    propagate_staleness(repo, store, scopes=scopes)
 
     refreshed = {"symbol": 0, "file": 0, "feature": 0, "repo": 0}
     unchanged = {"symbol": 0, "file": 0, "feature": 0, "repo": 0}
