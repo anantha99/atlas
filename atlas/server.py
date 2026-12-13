@@ -34,6 +34,7 @@ from .flags import load_flags, write_flag
 from .guardrails import Guardrail
 from .indexer import index_repo
 from .notes import detect_stale_notes, load_notes, notes_about, write_note
+from .proof import is_test_file
 from .store import Store, open_store
 from .summaries import refresh_summaries
 from .tracker import RepoTracker
@@ -98,11 +99,16 @@ class Atlas:
             if self.auto_refresh_memory and (
                 res.get("stale_summaries", 0) > 0 or res["indexed"] > 0 or res["removed"] > 0
             ):
+                include_tests = any(
+                    is_test_file(r["target"])
+                    for r in self.store.list_summaries(level="file", limit=50000)
+                )
                 mem = refresh_summaries(
                     self.repo,
                     self.store,
                     self.config,
                     notes=self.notes,
+                    include_tests=include_tests,
                     change_note="MR auto-sync",
                 )
                 res["memory_refreshed"] = mem["refreshed"]

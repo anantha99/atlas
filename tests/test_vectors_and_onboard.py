@@ -221,3 +221,26 @@ def test_hybrid_search_auto_selects_stored_api_embedding_model(
     assert hits and "vector" in hits[0]["match_sources"]
 
 
+def test_mr_auto_refresh_preserves_existing_test_summaries(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "app.py").write_text('def greet():\n    """Hi."""\n    return 1\n')
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_app.py").write_text('def test_greet():\n    """Verify greet."""\n    assert True\n')
+    _commit_all(repo, "init")
+
+    atlas = Atlas(repo, auto_refresh_memory=True)
+    index_repo(repo, atlas.store, log=lambda *_: None, strict=True)
+    refresh_summaries(repo, atlas.store, atlas.config, include_tests=True)
+    assert atlas.store.get_summary("file", "tests/test_app.py") is not None
+
+    # After a code merge, auto-refresh must keep existing test summaries intact.
+    (repo / "app.py").write_text('def greet():\n    """Hello."""\n    return 2\n')
+    _commit_all(repo, "edit app")
+    atlas.refresh()
+    assert atlas.store.get_summary("file", "tests/test_app.py") is not None
+    assert atlas.store.get_summary("symbol", "tests/test_app.py::test_greet") is not None
+
+
+
