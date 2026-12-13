@@ -414,6 +414,41 @@ def test_new_file_in_existing_feature_marks_feature_stale(tmp_path: Path):
     assert store.get_summary("feature", "feature:billing")["status"] == "current"
 
 
+def test_broken_citation_invalidates_symbol_and_file_summaries(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "caller.py").write_text("def call_it():\n    return 1\n")
+    (repo / "helper.py").write_text("def help_it():\n    return 2\n")
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+
+    def _cross_citing(level: str, target: str, evidence: dict):
+        cites = [target] if level in ("symbol", "file") else ["caller.py"]
+        if target in ("caller.py::call_it", "caller.py"):
+            cites.append("helper.py::help_it")
+        return {"title": target, "summary": f"Summary {target}", "citations": cites, "unknowns": ""}
+
+    refresh_summaries(repo, store, cfg, summarizer=_cross_citing)
+    assert "helper.py::help_it" in store.get_summary("symbol", "caller.py::call_it")["citations"]
+
+    # Delete helper.py without touching caller.py: caller's symbol & file summaries must flip to stale.
+    (repo / "helper.py").unlink()
+    _commit_all(repo, "remove helper.py")
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    assert store.get_summary("symbol", "caller.py::call_it")["status"] == "stale"
+    assert store.get_summary("file", "caller.py")["status"] == "stale"
+
+    # Refresh drops the broken citation and restores current status.
+    refresh_summaries(repo, store, cfg)
+    assert store.get_summary("symbol", "caller.py::call_it")["status"] == "current"
+    assert "helper.py::help_it" not in store.get_summary("symbol", "caller.py::call_it")["citations"]
+
+
+
 
 
 

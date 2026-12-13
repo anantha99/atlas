@@ -200,10 +200,12 @@ def propagate_staleness(repo: Path, store: Store, scopes: list[str] | None = Non
         if stored_file_hash != cur_hash:
             _enqueue("file", target, "file contents changed")
 
-    # 3. Check feature and repo summaries for broken citations or new files.
-    for level in ("feature", "repo"):
-        for row in store.list_summaries(level=level, limit=10000):
+    # 3. Check all summary levels for broken citations so stale references never stay current.
+    for level in LEVELS:
+        for row in store.list_summaries(level=level, limit=50000):
             target = row["target"]
+            if (level, target) in seen_stale:
+                continue
             if row["status"] == "stale":
                 seen_stale.add((level, target))
                 stale_queue.append((level, target))
