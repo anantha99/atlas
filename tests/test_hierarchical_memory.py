@@ -357,5 +357,37 @@ def test_no_index_refresh_does_not_pin_old_summary_to_new_code(tmp_path: Path):
     assert "New behavior" in store.get_summary("symbol", "svc.py::work")["summary"]
 
 
+def test_failed_extraction_file_does_not_regain_current_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "flaky.py").write_text('def run():\n    """Initial."""\n    return 1\n')
+    _commit_all(repo, "init")
+
+    cfg = load_config(repo)
+    store = open_store(repo, DB_REL)
+    index_repo(repo, store, log=lambda *_: None, strict=True)
+    refresh_summaries(repo, store, cfg)
+    assert store.get_summary("symbol", "flaky.py::run")["status"] == "current"
+
+    # Modify flaky.py and simulate extraction failure on re-index (non-strict).
+    (repo / "flaky.py").write_text('def run():\n    """Broken."""\n    return 2\n')
+    real_extract = extract
+
+    def _boom(lang: str, src: bytes):
+        if b"Broken" in src:
+            raise RuntimeError("parser crash")
+        return real_extract(lang, src)
+
+    monkeypatch.setattr("atlas.indexer.extract", _boom)
+    index_repo(repo, store, log=lambda *_: None, strict=False)
+    res = refresh_summaries(repo, store, cfg)
+    assert res["stale_remaining"] >= 3
+    assert store.get_summary("symbol", "flaky.py::run")["status"] == "stale"
+    assert store.get_summary("file", "flaky.py")["status"] == "stale"
+    assert store.get_summary("repo", "repo")["status"] == "stale"
+
+
+
 
 

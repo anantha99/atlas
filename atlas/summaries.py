@@ -133,6 +133,7 @@ def propagate_staleness(repo: Path, store: Store) -> int:
     """
     repo = repo.resolve()
     file_hashes = store.file_hashes()
+    error_files = {r["path"] for r in store.inventory_errors()}
     dirty_files = _unindexed_edited_files(repo, file_hashes)
     symbol_rows = store.db.execute(
         "SELECT file, qualname, line_start, line_end, doc, signature FROM symbols"
@@ -167,6 +168,9 @@ def propagate_staleness(repo: Path, store: Store) -> int:
             _enqueue("symbol", target, "symbol removed")
             continue
         fpath, ls, le, doc, sig = info
+        if fpath in error_files:
+            _enqueue("symbol", target, "file extraction failed")
+            continue
         if fpath in dirty_files:
             _enqueue("symbol", target, "index behind working tree; re-index required")
             continue
@@ -184,6 +188,9 @@ def propagate_staleness(repo: Path, store: Store) -> int:
         cur_hash = file_hashes.get(target)
         if cur_hash is None:
             _enqueue("file", target, "file removed")
+            continue
+        if target in error_files:
+            _enqueue("file", target, "file extraction failed")
             continue
         if target in dirty_files:
             _enqueue("file", target, "index behind working tree; re-index required")
@@ -427,7 +434,13 @@ def refresh_summaries(
     removed = {"symbol": 0, "file": 0, "feature": 0, "repo": 0}
 
     file_hashes = store.file_hashes()
-    unverified_files = _unindexed_edited_files(repo, file_hashes)
+    error_files = {r["path"] for r in store.inventory_errors()}
+    dirty_files = _unindexed_edited_files(repo, file_hashes)
+    unverified_files = error_files | dirty_files
+
+    def _unverified_reason(path: str) -> str:
+        return "file extraction failed" if path in error_files else "index behind working tree; re-index required"
+
     target_files = sorted(
         p for p in file_hashes if include_tests or not is_test_file(p)
     )
@@ -450,7 +463,7 @@ def refresh_summaries(
                 existing = store.get_summary("symbol", t)
                 file_to_symbol_hashes[fpath].append((t, existing["content_hash"] if existing else ""))
                 if existing is not None:
-                    store.mark_summary_stale("symbol", t, "index behind working tree; re-index required")
+                    store.mark_summary_stale("symbol", t, _unverified_reason(fpath))
                 continue
             shash = compute_symbol_hash(
                 repo,
@@ -522,7 +535,7 @@ def refresh_summaries(
         store.replace_summary_links("file", fpath, [("symbol", t) for t, _ in child_pairs])
         if fpath in unverified_files:
             if store.get_summary("file", fpath) is not None:
-                store.mark_summary_stale("file", fpath, "index behind working tree; re-index required")
+                store.mark_summary_stale("file", fpath, _unverified_reason(fpath))
             continue
         existing = store.get_summary("file", fpath)
         if (
